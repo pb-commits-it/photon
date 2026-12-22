@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Hygiene, Secret Scan & Config Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify commit identity and trailers
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import sys
+
+          allowed_author = "288492227+pb-commits-it@users.noreply.github.com"
+          allowed_committers = {allowed_author, "noreply@github.com"}
+          trailer_prefix = ("co-" + "authored" + "-by:").lower()
+
+          out = subprocess.check_output(
+              ["git", "log", "--format=%H%x09%ae%x09%ce"],
+              text=True,
+          )
+          for row in out.splitlines():
+              sha, ae, ce = row.split("\t")
+              if ae != allowed_author or ce not in allowed_committers:
+                  print(f"Unexpected commit identity on {sha[:12]}: author={ae} committer={ce}", file=sys.stderr)
+                  sys.exit(1)
+
+          bodies = subprocess.check_output(["git", "log", "--format=%H%x00%B%x1e"], text=True)
+          for rec in bodies.split("\x1e"):
+              rec = rec.strip()
+              if not rec or "\x00" not in rec:
+                  continue
+              sha, body = rec.split("\x00", 1)
+              for ln in body.splitlines():
+                  if ln.strip().lower().startswith(trailer_prefix):
+                      print(f"Disallowed trailer on {sha[:12]}", file=sys.stderr)
+                      sys.exit(1)
+          print("Commit identity and trailer checks passed.")
+          PY
+
+      - name: Install digest-pinned gitleaks and scan git history
+        run: |
+          GITLEAKS_VER="8.30.1"
+          GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          mkdir -p /tmp/gitleaks-bin
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp/gitleaks-bin gitleaks
+          /tmp/gitleaks-bin/gitleaks git --redact --exit-code 1 --no-banner .
+
+      - name: Lint shell scripts and validate JSON templates
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck jq
+          shellcheck scripts/apply-patch.sh configs/env.example.sh
+          jq empty configs/*.json
+
+  cpu-kernels-parity:
+    name: Zen 5 AVX-512 Kernels & 0-ULP Parity
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build build-essential binutils git ca-certificates
+
+      - name: Clone Project Maya v1.1.83 and apply Photon patch
+        run: |
+          git clone https://github.com/mw00/project-maya.git /tmp/project-maya
+          git -C /tmp/project-maya checkout 810e54edb20b0e547173b6cfbc40ad0c04fb59e0
+          ./scripts/apply-patch.sh /tmp/project-maya
+
+      - name: Build CPU kernels and verify zero static constructors
+        run: |
+          cmake -S /tmp/project-maya -B /tmp/project-maya/build -G Ninja \
+            -DMAYA_ENABLE_CUDA=OFF \
+            -DMAYA_BUILD_TESTS=ON \
+            -DMAYA_NATIVE_EXPERTS=ON \
+            -DCMAKE_BUILD_TYPE=Release
+          ninja -C /tmp/project-maya/build zen5_glm_iq_bench native_rows_exact_test glm_lane_row4_test
+          if readelf -S /tmp/project-maya/build/CMakeFiles/maya_kernels_cpu.dir/src/kernels/cpu/zen5_glm_iq.cpp.o | grep -qi init_array; then
+            echo "Unexpected .init_array static constructor in zen5_glm_iq.cpp.o" >&2
+            exit 1
+          fi
+
+      - name: Execute 0.000 ULP parity tests and microbenchmark
+        run: |
+          /tmp/project-maya/build/native_rows_exact_test
+          /tmp/project-maya/build/glm_lane_row4_test
+          /tmp/project-maya/build/zen5_glm_iq_bench
+
+  cuda-compile:
+    name: Offline CUDA Engine Compile (CPU-Only nvcc)
+    runs-on: ubuntu-24.04
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install CUDA 12.8 nvcc and headers
+        run: |
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build build-essential git ca-certificates \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-driver-dev-12-8 \
+            cuda-profiler-api-12-8 cuda-nvtx-12-8 libcublas-dev-12-8
+
+      - name: Clone Project Maya v1.1.83 and apply Photon patch
+        run: |
+          git clone https://github.com/mw00/project-maya.git /tmp/project-maya
+          git -C /tmp/project-maya checkout 810e54edb20b0e547173b6cfbc40ad0c04fb59e0
+          ./scripts/apply-patch.sh /tmp/project-maya
+
+      - name: Compile maya_engine and maya offline with nvcc
+        run: |
+          export PATH="/usr/local/cuda-12.8/bin:${PATH}"
+          cmake -S /tmp/project-maya -B /tmp/project-maya/build-cuda -G Ninja \
+            -DMAYA_ENABLE_CUDA=ON \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-12.8 \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+            -DCMAKE_CUDA_ARCHITECTURES=89 \
+            -DCMAKE_BUILD_TYPE=Release
+          ninja -C /tmp/project-maya/build-cuda maya_engine maya

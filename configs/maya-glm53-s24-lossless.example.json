@@ -1,0 +1,35 @@
+{
+  "exe": "/path/to/project-maya/build/maya",
+  "args": [
+    "--glm-pack",
+    "/path/to/Maya-S24/pack",
+    "--max-context",
+    "131072",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "512",
+    "--kv-streaming",
+    "on",
+    "--kv-resident",
+    "20480",
+    "--vram-reserve-mib",
+    "450",
+    "--expert-profile",
+    "/path/to/tuning/expert-profile-glm-s24-swe.bin"
+  ],
+  "cwd": "/path/to/project-maya",
+  "tokenizer": "/path/to/Maya-S24/pack/tokenizer",
+  "model_name": "glm-5.3-flash",
+  "log": "/tmp/maya-glm53/engine-128k.log",
+  "host": "127.0.0.1",
+  "port": 8081,
+  "gpu": [
+    0
+  ],
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95
+  },
+  "reasoning_effort": "high"
+}

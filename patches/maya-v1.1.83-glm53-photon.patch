@@ -1,0 +1,568 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 15a80b3..91ab64b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1817,10 +1817,14 @@ if(MAYA_NATIVE_EXPERTS)
+   # part of maya_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
+   # one-pass static linking has no cycle to resolve)
+   if(MAYA_CPU_X86)
++    if(UNIX AND NOT APPLE)
++      enable_language(ASM)
++      target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/zen5_glm_iq_asm.S)
++    endif()
+     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
+                                              src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx512.cpp
+                                              src/kernels/cpu/iq_avx512_one.cpp src/kernels/cpu/iq2v_rows.cpp
+-                                             src/kernels/cpu/iq3v_rows.cpp)
++                                             src/kernels/cpu/iq3v_rows.cpp src/kernels/cpu/zen5_glm_iq.cpp)
+   else()
+     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
+   endif()
+@@ -1856,6 +1860,8 @@ if(MAYA_NATIVE_EXPERTS)
+     # the one-token IQ2_XXS rows: VBMI's multishift and BMI2's pdep (run only where cpu_avx512_ok() and BMI2 say so)
+     set_source_files_properties(src/kernels/cpu/iq_avx512_one.cpp PROPERTIES COMPILE_OPTIONS
+                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vbmi;-mbmi2;-mf16c;-mfma;-ffp-contract=off")
++    set_source_files_properties(src/kernels/cpu/zen5_glm_iq.cpp PROPERTIES COMPILE_OPTIONS
++                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mbmi2;-mf16c;-mfma;-ffp-contract=off")
+     # (AVX-512F/BW only: Skylake-SP Xeons have no VNNI, and this kernel does not need it)
+     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mf16c;-mfma")
+@@ -2172,3 +2178,9 @@ endif()
+ 
+ # the glm-dsa (GLM-5.3) sources and tests, kept in their own file
+ include(cmake/glm_dsa.cmake OPTIONAL)
++
++if(MAYA_BUILD_TESTS AND MAYA_NATIVE_EXPERTS)
++  add_executable(zen5_glm_iq_bench tests/zen5_glm_iq_bench.cpp)
++  target_include_directories(zen5_glm_iq_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  target_link_libraries(zen5_glm_iq_bench PRIVATE maya_kernels_cpu Threads::Threads)
++endif()
+diff --git a/src/core/glm_fast_path.cu b/src/core/glm_fast_path.cu
+index 21a1067..32654f0 100644
+--- a/src/core/glm_fast_path.cu
++++ b/src/core/glm_fast_path.cu
+@@ -23,6 +23,9 @@
+ #include "maya/core/expert_cache.hpp"
+ #include "maya/core/glm_helper_link.hpp"
+ #include "maya/core/glm_model.hpp"
++#ifndef _WIN32
++#include <glob.h>
++#endif
+ #include "maya/core/glm_dsa_split.hpp"   // glm-dsa B6.3
+ #include "maya/core/glm_dsa_spec.hpp"   // glm-dsa B11.2 / B11.3
+ #include "maya/core/glm_ngram_draft.hpp"   // glm-dsa B14.13
+@@ -708,9 +711,87 @@ static cudaError_t upload_staged(uint8_t* stage, size_t stage_bytes, void* dst,
+ 
+ namespace glmfast {
+ 
++#ifndef _WIN32
++static double read_nvme_max_temp_c() noexcept {
++    static const std::vector<std::string> paths = [] {
++        std::vector<std::string> out;
++        glob_t g{};
++        if (glob("/sys/class/nvme/nvme*/hwmon*/temp*_input", 0, nullptr, &g) == 0) {
++            for (size_t i = 0; i < g.gl_pathc; ++i) out.emplace_back(g.gl_pathv[i]);
++            globfree(&g);
++        }
++        return out;
++    }();
++    double hi = -1.0;
++    for (const auto& p : paths) {
++        if (FILE* f = std::fopen(p.c_str(), "r")) {
++            long long mc = 0;
++            if (std::fscanf(f, "%lld", &mc) == 1 && mc > 0) hi = std::max(hi, (double) mc / 1000.0);
++            std::fclose(f);
++        }
++    }
++    return hi;
++}
++
++static std::atomic<bool> g_nvme_pace_stop{false};
++static std::atomic<int64_t> g_nvme_pause_until_ms{0};
++
++static int64_t nvme_now_ms() noexcept {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++static double nvme_pace_now(double max_c, uint64_t* paused_ms_acc = nullptr, int max_wait_ms = 4000) noexcept {
++    if (max_c <= 0.0 || g_nvme_pace_stop.load(std::memory_order_relaxed)) return -1.0;
++    double tc = read_nvme_max_temp_c();
++    if (tc < 0.0) return -1.0;
++    const double soft_c = max_c - 2.0;
++    int waited = 0;
++    if (tc >= max_c) {
++        while (tc >= max_c - 1.0 && waited < max_wait_ms && !g_nvme_pace_stop.load(std::memory_order_relaxed)) {
++            const int step = std::min(150, max_wait_ms - waited);
++            g_nvme_pause_until_ms.store(nvme_now_ms() + step, std::memory_order_release);
++            std::this_thread::sleep_for(std::chrono::milliseconds(step));
++            waited += step;
++            if (paused_ms_acc) *paused_ms_acc += (uint64_t) step;
++            tc = read_nvme_max_temp_c();
++            if (tc < 0.0) break;
++        }
++    } else if (tc >= soft_c) {
++        const int ms = std::min(max_wait_ms, (int) (15.0 + 60.0 * (tc - soft_c) / 2.0));
++        g_nvme_pause_until_ms.store(nvme_now_ms() + ms, std::memory_order_release);
++        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
++        if (paused_ms_acc) *paused_ms_acc += (uint64_t) ms;
++    }
++    return tc;
++}
++#else
++static std::atomic<bool> g_nvme_pace_stop{false};
++static double read_nvme_max_temp_c() noexcept { return -1.0; }
++static double nvme_pace_now(double, uint64_t* = nullptr, int = 4000) noexcept { return -1.0; }
++#endif
++
+ // [off, off + len) of a shard into dst: O_DIRECT through an aligned per-thread bounce buffer when the shard has a
+ // direct fd (no page cache), a buffered pread otherwise, the mapping as the last resort
+ void read_slice(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst) {
++    static const double run_max_c = [] {
++        const char* v = std::getenv("MAYA_NVME_RUN_MAX_C");
++        return (v != nullptr && v[0] != '\0') ? std::atof(v) : 72.5;
++    }();
++    if (run_max_c > 0.0 && !g_nvme_pace_stop.load(std::memory_order_relaxed)) {
++        static std::atomic<int64_t> last_chk_ms{0};
++        const int64_t now_ms = nvme_now_ms();
++        const int64_t until = g_nvme_pause_until_ms.load(std::memory_order_acquire);
++        if (until > now_ms) {
++            const int64_t wait_ms = std::min<int64_t>(until - now_ms, 500);
++            std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
++        } else {
++            int64_t prev = last_chk_ms.load(std::memory_order_relaxed);
++            if (now_ms - prev >= 100 && last_chk_ms.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed)) {
++                nvme_pace_now(run_max_c, nullptr, 1500);
++            }
++        }
++    }
+ #ifndef _WIN32
+     if (sh.fd_direct >= 0) {
+         // freed when its thread ends
+@@ -832,6 +913,7 @@ void cpu_win_alloc(Glm5Model::FastState* F, const Glm5Geometry& g, bool exl3);
+ 
+ bool Glm5Model::fast_setup(std::string& err) {
+     cudaSetDevice(dev_);
++    glmfast::g_nvme_pace_stop.store(false, std::memory_order_release);
+     auto* F = new FastState();
+     fast_ = F;
+     // Not on Windows: there an APU's GPU memory is a fixed carve-out (AMD's Variable Graphics Memory, or the BIOS)
+@@ -5001,6 +5083,12 @@ bool Glm5Model::fast_warm(std::string& err) {
+     size_t done_bytes = 0, total_bytes = 0;
+     for (const auto& j : jobs) total_bytes += F->L[(size_t) j.il].blob;
+     int last_pct = -1;
++    static const double warm_max_c = [] {
++        const char* v = std::getenv("MAYA_NVME_WARM_MAX_C");
++        return (v != nullptr && v[0] != '\0') ? std::atof(v) : 71.5;
++    }();
++    double warm_peak_c = glmfast::read_nvme_max_temp_c();
++    uint64_t warm_paced_ms = 0;
+     std::vector<glmwarm::Piece> pc;   // glm-dsa B8.1: a file-order batch's reads
+     for (size_t b = 0; b < jobs.size(); b += 8) {
+         const int nb = (int) std::min<size_t>(8, jobs.size() - b);
+@@ -5062,6 +5150,10 @@ bool Glm5Model::fast_warm(std::string& err) {
+             done_bytes += F->L[(size_t) J.il].blob;
+         }
+         cudaStreamSynchronize(F->copy);
++        if (warm_max_c > 0.0) {
++            const double tc = glmfast::nvme_pace_now(warm_max_c, &warm_paced_ms);
++            if (tc > warm_peak_c) warm_peak_c = tc;
++        }
+         const int pct = (int) (100.0 * (double) done_bytes / (double) std::max<size_t>(1, total_bytes));
+         if (pct / 10 != last_pct / 10) {
+             last_pct = pct;
+@@ -5084,6 +5176,7 @@ bool Glm5Model::fast_warm(std::string& err) {
+         how = "file order: " + std::to_string(n_reads) + " reads in " + std::to_string(n_runs) + " runs, " +
+               std::to_string(n_moved) + " of " + std::to_string(jobs.size()) + " experts moved";
+     }
++    if (warm_peak_c > 0.0) std::fprintf(stderr, "glm fast: NVMe thermal guard peak=%.2f C (cap=%.1f C, paced=%llu ms)\n", warm_peak_c, warm_max_c, (unsigned long long) warm_paced_ms);
+     std::fprintf(stderr, "glm fast: CUDA%d tiers warm: %zu experts (%.1f GB) in %.0f s (%.1f MB/s; %s)\n", dev_,
+                  jobs.size(), (double) total_bytes / 1e9, s, (double) total_bytes / 1e6 / std::max(1e-9, s),
+                  how.c_str());
+@@ -5098,6 +5191,7 @@ void Glm5Model::fast_destroy() {
+     cudaSetDevice(dev_);
+     prefill_destroy();
+     win_free();
++    glmfast::g_nvme_pace_stop.store(true, std::memory_order_release);
+     F->quit.store(true);
+     if (F->svc.joinable()) F->svc.join();
+     {
+diff --git a/src/core/glm_fast_state.hpp b/src/core/glm_fast_state.hpp
+index 914f65c..4cc55a1 100644
+--- a/src/core/glm_fast_state.hpp
++++ b/src/core/glm_fast_state.hpp
+@@ -185,6 +185,39 @@ inline bool prefill_submit() {
+ #endif
+ }
+ 
++#if !defined(__CUDA_ARCH__) && (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__APPLE__)
++inline uint32_t glm_mwaitx_cycles() noexcept {
++    static const uint32_t cyc = []() noexcept -> uint32_t {
++        const char* e = std::getenv("MAYA_POOL_MWAITX");
++        const long long ask = (e != nullptr && e[0] != 0) ? std::atoll(e) : 24000LL;
++        if (ask <= 0) return 0u;
++        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
++        asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000000u));
++        if (eax < 0x80000001u) return 0u;
++        asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000001u));
++        if (((ecx >> 29) & 1u) == 0u) return 0u;
++        const uint32_t c = (uint32_t) std::min<long long>(ask, 200000LL);
++        std::fprintf(stderr, "glm cpu pool: Zen 5 MONITORX/MWAITX hardware park active (%u cycles; MAYA_POOL_MWAITX=0 disables)\n", c);
++        return c;
++    }();
++    return cyc;
++}
++
++template <typename T>
++inline void glm_mwaitx_eq(const std::atomic<T>& word, T expected, uint32_t cycles) noexcept {
++    uint64_t rax_a = (uint64_t) (uintptr_t) &word;
++    uint32_t rcx_z = 0u, rdx_z = 0u;
++    asm volatile(".byte 0x0f, 0x01, 0xfa" : : "a"(rax_a), "c"(rcx_z), "d"(rdx_z) : "memory");
++    if (word.load(std::memory_order_acquire) != expected) return;
++    uint32_t eax_h = 0u, ecx_ext = 2u, ebx_timer = cycles;
++    asm volatile(".byte 0x0f, 0x01, 0xfb" : : "a"(eax_h), "c"(ecx_ext), "b"(ebx_timer) : "memory");
++}
++#else
++inline uint32_t glm_mwaitx_cycles() noexcept { return 0u; }
++template <typename T>
++inline void glm_mwaitx_eq(const std::atomic<T>&, T, uint32_t) noexcept {}
++#endif
++
+ // a thread's CPUs: `cpus` (empty: left to the OS).  Linux only; elsewhere a no-op.
+ inline void pin_thread(std::thread::native_handle_type h, const std::vector<int>& cpus) {
+ #ifdef __linux__
+@@ -256,7 +289,13 @@ public:
+             cv_.notify_all();
+         }
+         work(g);
+-        while (done_.load(std::memory_order_acquire) < n) cpu_relax();
++        const uint32_t mw_cyc = glm_mwaitx_cycles();
++        for (;;) {
++            const int d = done_.load(std::memory_order_acquire);
++            if (d >= n) break;
++            if (mw_cyc > 0) glm_mwaitx_eq(done_, d, 8000u);
++            else            cpu_relax();
++        }
+     }
+     int size() const { return (int) th_.size() + 1; }
+     // the workers' CPUs from now on, as the constructor's cpus / one_to_one (an empty list changes nothing; Linux)
+@@ -309,11 +348,14 @@ private:
+                 continue;
+             }
+             const auto t0 = std::chrono::steady_clock::now();
++            const uint32_t mw_cyc = glm_mwaitx_cycles();
++            const int check_mask = mw_cyc > 0 ? 15 : 255;
+             int spins = 0;
+             while (gen_.load(std::memory_order_acquire) == seen) {
+                 if (quit_.load(std::memory_order_relaxed)) return;
+-                cpu_relax();
+-                if ((++spins & 255) == 0 &&
++                if (mw_cyc > 0) glm_mwaitx_eq(gen_, seen, mw_cyc);
++                else            cpu_relax();
++                if ((++spins & check_mask) == 0 &&
+                     std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
+                     std::unique_lock<std::mutex> lk(mu_);
+                     sleeping_.fetch_add(1);
+@@ -421,9 +463,11 @@ private:
+     std::vector<std::thread> th_;
+     std::mutex mu_, run_mu_;
+     std::condition_variable cv_, idle_cv_;
+-    const std::function<void(int)>* volatile fn_ = nullptr;
+-    std::atomic<int> total_{0}, done_{0}, sleeping_{0}, active_;
+-    std::atomic<uint64_t> ticket_{0}, gen_{0};
++    alignas(64) const std::function<void(int)>* volatile fn_ = nullptr;
++    std::atomic<int> total_{0}, sleeping_{0}, active_;
++    alignas(64) std::atomic<uint64_t> gen_{0};
++    alignas(64) std::atomic<uint64_t> ticket_{0};
++    alignas(64) std::atomic<int> done_{0};
+     std::atomic<bool> quit_{false};
+     const bool concurrent_;
+     Slot slots_[kSlots];
+diff --git a/src/core/glm_prefill.cu b/src/core/glm_prefill.cu
+index d664583..61a0af3 100644
+--- a/src/core/glm_prefill.cu
++++ b/src/core/glm_prefill.cu
+@@ -1186,6 +1186,38 @@ static std::pair<int64_t, int64_t> weight_scratch(const Glm5Geometry& g, bool ha
+ }
+ static constexpr size_t kPfWorkspace = (size_t) 16 << 20;   // cuBLAS
+ 
++struct PrefillSkipMask {
++    uint32_t w[16];
++};
++
++__global__ void prefill_renorm_skip_kernel(const int* __restrict__ ids, float* __restrict__ rw,
++                                           int T, int K, PrefillSkipMask mask, int norm_w) {
++    const int t = (int) (blockIdx.x * blockDim.x + threadIdx.x);
++    if (t >= T) return;
++    const int base = t * K;
++    double full_sum = 0.0, kept_sum = 0.0;
++    unsigned int skipped = 0u;
++    for (int i = 0; i < K; ++i) {
++        const int e = ids[base + i];
++        const float wi = rw[base + i];
++        full_sum += (double) wi;
++        const bool sk = (e >= 0 && e < 512) && ((mask.w[e >> 5] >> (e & 31)) & 1u);
++        if (sk) {
++            skipped |= (1u << i);
++            rw[base + i] = 0.0f;
++        } else {
++            kept_sum += (double) wi;
++        }
++    }
++    if (skipped != 0u && norm_w != 0 && kept_sum > 1e-12) {
++        const float renorm = (float) (full_sum / kept_sum);
++        for (int i = 0; i < K; ++i) {
++            if (!((skipped >> i) & 1u)) rw[base + i] *= renorm;
++        }
++    }
++}
++
++
+ // ---------------------------------------------------------------- setup
+ bool Glm5Model::prefill_setup(std::string& err) {
+     (void) err;
+@@ -3305,6 +3337,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+             bool dev;
+         };
+         std::vector<Staged> staged;
++        std::vector<int> skip_set;
++        PrefillSkipMask skip_mask{};
+         int nb = 0;   // h_bounds fill
+         int rows_res = 0, max_res = 0;
+         const int b_res = nb;
+@@ -3382,6 +3416,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+                 if (dev) src = P.slot_ptr(vs);
+                 else if (rs >= 0 && (RC.st[(size_t) rs] == FastState::kRHold || RC.st[(size_t) rs] == FastState::kRHelper))
+                     src = RC.slot((size_t) rs);
++                if (src == nullptr && F->disk_skip_from == 0 && e >= 0 && e < 512) {
++                    skip_set.push_back(e);
++                    skip_mask.w[e >> 5] |= (1u << (e & 31));
++                    continue;
++                }
+                 staged.push_back(Staged{e, src, dev});
+             }
+             // the prompt's routing feeds the LFU counts the decode's tiers evict by
+@@ -3556,6 +3595,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+             rows += S->h_counts[hx.e];
+         }
+         const int hlp_nrows = rows - hlp_r0;
++        for (int se : skip_set) {
++            S->h_base[se] = rows;
++            rows += S->h_counts[se];
++        }
+         if (rows != T * K) {
+             err = "glm prefill: layer " + std::to_string(il) + " planned " + std::to_string(rows) + " of " +
+                   std::to_string(T * K) + " routed rows";
+@@ -3569,6 +3612,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+         cudaMemcpyAsync(M.bounds, S->h_bounds, (size_t) nb * sizeof(int), cudaMemcpyHostToDevice, s);
+         if (n_light > 0)
+             cudaMemcpyAsync(M.bounds + kLightOff, h_light, (size_t) 3 * n_light * sizeof(int), cudaMemcpyHostToDevice, s);
++        if (!skip_set.empty()) {
++            prefill_renorm_skip_kernel<<<(unsigned) ((T + 127) / 128), 128, 0, s>>>(
++                M.ids, M.rw, T, K, skip_mask, g.norm_w != 0 ? 1 : 0);
++        }
+         gb::expert_scatter(M.ids, M.rank, M.base, T * K, K, M.row_tok, M.pos, s);
+         if (cpu_nrows > 0) {
+             if (!cpu_bufs(cpu_nrows)) {
+@@ -4142,7 +4189,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
+             seg_end = dq.n.load();
+         }
+         pred_layer = -1;
+-        if (pred_t > 0 && T >= pred_t && il + 1 < l1_ && F->L[(size_t) il + 1].moe) {
++        if (F->disk_skip_from != 0 && pred_t > 0 && T >= pred_t && il + 1 < l1_ && F->L[(size_t) il + 1].moe) {
+             pred_e = disk_only(il + 1);
+             pred0 = dq.n.load();
+             for (int e : pred_e) dq.push(il + 1, e);
+diff --git a/src/core/glm_window.cu b/src/core/glm_window.cu
+index 03d0554..ffb76d2 100644
+--- a/src/core/glm_window.cu
++++ b/src/core/glm_window.cu
+@@ -783,7 +783,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
+                           g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
+                           W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
+                           nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
+-                          scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
++                          scr, t0 + T, il == mtp_il_ ? 8 : F->disk_skip_from, il == mtp_il_ ? 0.0f : F->disk_skip_w, 0.0f, 0, true,
+                           g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
+             ++F->expected;
+             // (every expert in VRAM: the wait and the fetch are no-ops - fast_moe's all_resident, 2 launches a token)
+@@ -945,7 +945,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
+         gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
+                       g.norm_w != 0, il, x, E, md, W.sh_g + (size_t) t * FFs, W.sh_u + (size_t) t * FFs,
+                       g.swiglu_shexp, FFs, F->sh_hq, s, nullptr, nullptr, 0, nullptr, ah_bias, 0, keep,
+-                      lane ? F->cpu_plan : 0ull, promote_min, 0, 0, 0, nullptr, 0, 8, 0.0f, 0.0f, 0, true,
++                      lane ? F->cpu_plan : 0ull, promote_min, 0, 0, 0, nullptr, 0, il == mtp_il_ ? 8 : F->disk_skip_from, il == mtp_il_ ? 0.0f : F->disk_skip_w, 0.0f, 0, true,
+                       g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
+         ++F->expected;
+         if (!F->all_resident) {
+diff --git a/src/kernels/cpu/native_expert.cpp b/src/kernels/cpu/native_expert.cpp
+index 7982661..547dd32 100644
+--- a/src/kernels/cpu/native_expert.cpp
++++ b/src/kernels/cpu/native_expert.cpp
+@@ -5,6 +5,7 @@
+ #include "maya/kernels/cpu/expert.hpp"
+ #include "maya/kernels/cpu/iq_avx512.hpp"
+ #include "maya/kernels/cpu/iq_avx512_one.hpp"
++#include "maya/kernels/cpu/zen5_glm_iq.hpp"
+ #include "maya/kernels/cpu/iq_avx2.hpp"
+ #include "maya/kernels/cpu/expert_layout.hpp"
+ #include "maya/kernels/cpu/glm_lane_row4.hpp"   // glm-dsa B14.9: MAYA_GLM_LANE_ROW4 lane hooks
+@@ -102,6 +103,23 @@ bool rows_match_ggml(RowsFn fn, int type, std::initializer_list<int> nts = {2, 5
+     return true;
+ }
+ 
++bool pick_zen5_exact(int type) {
++    if (!zen5_glm_iq_supported(type)) return false;
++    init_once();
++    if (rows_match_ggml(zen5_glm_iq_rows, type, {1, 2, 5, 11}, 35)) return true;
++    std::fprintf(stderr, "native experts: Zen 5 ASM %s rows differed from ggml-cpu vec_dot - falling back\n",
++                 ggml_type_name((ggml_type) type));
++    return false;
++}
++
++bool zen5_exact(int type) {
++    if (type < 0 || type >= GGML_TYPE_COUNT) return false;
++    static std::once_flag once[GGML_TYPE_COUNT];
++    static bool ok[GGML_TYPE_COUNT];
++    std::call_once(once[type], [type] { ok[type] = pick_zen5_exact(type); });
++    return ok[type];
++}
++
+ RowsFn pick_rows(int type) {
+     static const bool on = [] {
+         const char* v = std::getenv("MAYA_GLM_CPU_MT");
+@@ -109,6 +127,7 @@ RowsFn pick_rows(int type) {
+     }();
+     if (!on) return nullptr;
+     init_once();
++    if (zen5_exact(type)) return zen5_glm_iq_rows;
+     // AVX-512 where cpu_avx512_ok() (VNNI and VBMI: Ice Lake / Zen 4 and later, which run 512-bit integer code at
+     // full clock); on a Skylake-SP Xeon 6152 the AVX-2 rows were 7-13% faster (glm_cpu_bench, Maya-L, 2-16 tokens)
+     const bool avx512 = cpu_avx512_ok() && std::getenv("MAYA_NO_IQ512") == nullptr;
+@@ -158,6 +177,7 @@ RowsFn pick_rows1(int type) {
+         return (mt == nullptr || std::atoi(mt) != 0) && (v == nullptr || std::atoi(v) != 0);
+     }();
+     if (!on) return nullptr;
++    if (zen5_exact(type)) return zen5_glm_iq_rows;
+     if (std::getenv("MAYA_NO_IQ512") == nullptr && iq512_one_supported(type)) {
+         init_once();
+         if (rows_match_ggml(iq512_one_rows, type, {1}, 306)) return iq512_one_rows;
+@@ -346,6 +366,18 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate_base, const ui
+     const int n = (int) f.n_embd;
+     const bool clamp = swiglu_limit != std::numeric_limits<float>::infinity();
+     if (r1 > r0) {
++        static const bool allow_mt = [] {
++            const char* mt = std::getenv("MAYA_GLM_CPU_MT");
++            return mt == nullptr || std::atoi(mt) != 0;
++        }();
++        static const bool allow_1t = [] {
++            const char* v1 = std::getenv("MAYA_GLM_CPU_1T");
++            return v1 == nullptr || std::atoi(v1) != 0;
++        }();
++        if (allow_mt && (nt >= 2 || allow_1t) && zen5_exact(f.gu_type)) {
++            if (zen5_glm_iq_gu_split(f.gu_type, gate_base, up_base, f.gu_row, n, act, nt, ff, r0, r1, swiglu_limit))
++                return;
++        }
+         if (const RowsFn fn = exact_rows_nt(f.gu_type, nt)) {
+             // every gate row of the range for all tokens (each row decoded once per group of tokens), then every up
+             // row, then the same epilogue as below on the same values
+@@ -395,6 +427,18 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate_base, const ui
+ void native_down_rows_split(const NativeFmt& f, const uint8_t* down_base, const void* const* hq,
+                             int nt, float* const* out, int r0, int r1) {
+     if (r1 > r0) {
++        static const bool allow_mt = [] {
++            const char* mt = std::getenv("MAYA_GLM_CPU_MT");
++            return mt == nullptr || std::atoi(mt) != 0;
++        }();
++        static const bool allow_1t = [] {
++            const char* v1 = std::getenv("MAYA_GLM_CPU_1T");
++            return v1 == nullptr || std::atoi(v1) != 0;
++        }();
++        if (allow_mt && (nt >= 2 || allow_1t) && zen5_exact(f.d_type)) {
++            if (zen5_glm_iq_down_split(f.d_type, down_base, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1))
++                return;
++        }
+         if (const RowsFn fn = exact_rows_nt(f.d_type, nt)) {
+             thread_local std::vector<float*> o;
+             o.resize((size_t) nt);
+diff --git a/src/kernels/cpu/pool.cpp b/src/kernels/cpu/pool.cpp
+index 17276dc..667eaeb 100644
+--- a/src/kernels/cpu/pool.cpp
++++ b/src/kernels/cpu/pool.cpp
+@@ -25,6 +25,35 @@ namespace {
+ constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
+     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
+ }
++
++#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__APPLE__)
++uint32_t pool_mwaitx_cycles() noexcept {
++    static const uint32_t cyc = []() noexcept -> uint32_t {
++        const char* e = std::getenv("MAYA_POOL_MWAITX");
++        const long long ask = (e != nullptr && e[0] != 0) ? std::atoll(e) : 24000LL;
++        if (ask <= 0) return 0u;
++        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
++        asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000000u));
++        if (eax < 0x80000001u) return 0u;
++        asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000001u));
++        if (((ecx >> 29) & 1u) == 0u) return 0u;
++        return (uint32_t) std::min<long long>(ask, 200000LL);
++    }();
++    return cyc;
++}
++
++inline void pool_mwaitx_u32(const std::atomic<uint32_t>& word, uint32_t expected, uint32_t cycles) noexcept {
++    uint64_t rax_a = (uint64_t) (uintptr_t) &word;
++    uint32_t rcx_z = 0u, rdx_z = 0u;
++    asm volatile(".byte 0x0f, 0x01, 0xfa" : : "a"(rax_a), "c"(rcx_z), "d"(rdx_z) : "memory");
++    if (word.load(std::memory_order_acquire) != expected) return;
++    uint32_t eax_h = 0u, ecx_ext = 2u, ebx_timer = cycles;
++    asm volatile(".byte 0x0f, 0x01, 0xfb" : : "a"(eax_h), "c"(ecx_ext), "b"(ebx_timer) : "memory");
++}
++#else
++inline uint32_t pool_mwaitx_cycles() noexcept { return 0u; }
++inline void pool_mwaitx_u32(const std::atomic<uint32_t>&, uint32_t, uint32_t) noexcept {}
++#endif
+ }  // namespace
+ 
+ std::vector<int> physical_cores(bool skip_first) {
+@@ -239,11 +268,14 @@ void ExpertPool::worker(int id) {
+         // After `kSpinBeforeSleep` with no work the worker sleeps instead (issue #4).  The clock is read once
+         // every 1024 pauses, so the spin itself is unchanged.
+         const auto parked_at = std::chrono::steady_clock::now();
++        const uint32_t mw_cyc = pool_mwaitx_cycles();
++        const uint32_t check_mask = mw_cyc > 0 ? 15u : 1023u;
+         uint32_t spins = 0;
+         while (epoch_.load(std::memory_order_acquire) == seen) {
+             if (stop_.load(std::memory_order_relaxed)) return;
+-            maya_cpu_pause();
+-            if ((++spins & 1023u) != 0) continue;
++            if (mw_cyc > 0) pool_mwaitx_u32(epoch_, seen, mw_cyc);
++            else            maya_cpu_pause();
++            if ((++spins & check_mask) != 0) continue;
+             if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
+             std::unique_lock<std::mutex> lk(sleep_mu_);
+             wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
+diff --git a/src/kernels/cuda/glm_fast.cu b/src/kernels/cuda/glm_fast.cu
+index 787ecf9..82d0aa6 100644
+--- a/src/kernels/cuda/glm_fast.cu
++++ b/src/kernels/cuda/glm_fast.cu
+@@ -4402,6 +4402,19 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
+         s_promo = promo;
+         s_cpu = cpu;
+         s_skip = skip;
++        if (skip != 0u) {
++            double full_sum = 0.0, kept_sum = 0.0;
++            for (int i = 0; i < a.k; ++i) {
++                full_sum += (double) s_w[i];
++                const bool executed = (s_plan[i] != 0ull) || (((cpu >> i) & 1u) != 0u);
++                if (((skip >> i) & 1u) || !executed) s_w[i] = 0.0f;
++                else kept_sum += (double) s_w[i];
++            }
++            if (a.norm_w && kept_sum > 1e-12) {
++                const float renorm = (float) (full_sum / kept_sum);
++                for (int i = 0; i < a.k; ++i) s_w[i] *= renorm;
++            }
++        }
+         pt[2] = clock64();   // the entries' plan
+         // PREFETCH: the predicted experts of the next layer that are not in VRAM but are in the RAM tier claim
+         // that layer's spares now (one spare stays for its real misses); the side stream copies them while this
