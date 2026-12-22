@@ -1,0 +1,130 @@
+# Photon — `GLM-5.3-Flash` (`88.2 GB` MoE) on One `12 GB` GPU
+
+Zen 5 AVX-512 VBMI/VNNI assembly MoE kernels, 12 GB three-tier expert residency with unbiased zero-disk renormalization, `MONITORX`/`MWAITX` hardware worker parking, and closed-loop NVMe thermal pacing for `GLM-5.3-Flash` (`Maya-S24`, `11,264` routed experts, `128K` context) on one `12 GB RTX 5070` with a `Ryzen 7 9700X` and `64 GB DDR5`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/photon-architecture-dark.svg">
+  <img src="assets/photon-architecture.svg" alt="Photon three-tier expert residency schematic, PCIe 4.0 x16 dataflow, decode and drafter shootout, batched GPU prefill speedup, Zen 5 AVX-512 kernel bandwidth, and closed-loop NVMe thermal pacing on one 12 GB RTX 5070.">
+</picture>
+
+## Highlights
+
+1. **`GLM-5.3-Flash` (`88.2 GB` MoE, `128K` context)** running locally on **one `12 GB RTX 5070`** with an **AMD `Ryzen 7 9700X`** (`8c/16t` Zen 5) and **`64 GB DDR5`**.
+2. **Decode (`6.9×` over stock `v1.1.83`):** `3.3–3.9 → 25.8 tok/s` pure decode (**`21.8 tok/s`** end-to-end across the 4-arm shootout suite).
+3. **Prefill (`70×` over stock `v1.1.83`):** `3–4 → 290 tok/s` peak batched 512-token GPU prefill (**`256 tok/s`** measured live on a `20,543`-token prompt in `80.3 s`, saturating PCIe 4.0 ×16 at `26.7 GB/s` with `0` pipeline gaps).
+4. **Hand-written Zen 5 AVX-512 VBMI/VNNI assembly kernels (`src/kernels/cpu/zen5_glm_iq_asm.S`):** **bit-exact `0.000 ULP` parity** (`7,542/7,542` checks against `ggml-cpu`), `0` `.init_array` static constructors, and **`54.8 GB/s`** at `8` threads (`+64.6%` at `1t`, `+28.1%` at `8t`, `+37.8%` on `K=5` speculative verify windows).
+5. **12 GB three-tier expert residency:** pins the **`682` hottest SWE-profiled experts** in GDDR7 (`4.52 GB`) and **`~7,298` experts** in DDR5 (`48.5 GB`, `~7,980 / 11,264` resident in silicon), lends **`492 MB`** of VRAM slots during 512-token batched prefill, and uses unbiased kept-weight renormalization (`full_sum / kept_sum`) in `fast` mode (`0.00` disk reads/tok) or exact `8/8` routing in `lossless` mode.
+6. **Drafter shootout (`NextN MTP` vs `DFlash2`):** built-in `NextN MTP` beat `DFlash2` by **`+43.9%`** (**`21.8` vs `15.1 tok/s`**) because `DFlash2`'s `717 MB` footprint evicted `136` hot GPU experts (`682 → 546`).
+7. **Thermal pacing & hardware worker parking:** `MONITORX`/`MWAITX` worker parking and closed-loop C++ `/sys/class/nvme` thermal pacing took the `2 TB NVMe SSD` from **`84.9 °C` to `63.8–70.9 °C`** with **`0 B` swap**.
+
+---
+
+## Engineering Overview
+
+### Why Fitting an `88.2 GB` MoE onto One `12 GB` Card Is Hard
+
+`GLM-5.3-Flash` (`Maya-S24` quantized pack) spans **`88.2 GB`** across **`11,264` routed experts** (`top-8` active per token) plus dense attention/shared-expert trunk layers and a `128K` KV cache. On one `12 GB RTX 5070` (`11.47 GB` usable VRAM alongside `64 GB` host DDR5 and an unheatsinked `2 TB NVMe SSD`), stock `Project Maya v1.1.83` hits three walls simultaneously:
+
+- **Prefill collapse (`3–4 tok/s`):** after reserving dense trunk weights and streamed KV state, VRAM cannot lend the default `718 MB` staging arena, forcing prefill back to token-by-token execution.
+- **Storage-bound decode (`3.31–3.95 tok/s`):** `~3,284` cold tail experts spill past `64 GB` RAM onto NVMe, triggering `58–69` synchronous `O_DIRECT` SSD reads per generated token.
+- **NVMe thermal runaway (`84.9 °C`):** sustained cold-expert warming and disk-backed routing push an unheatsinked NVMe controller to `84.9 °C`.
+
+### What Worked
+
+1. **Three-tier residency, `492 MB` prefill slot loan & unbiased zero-disk renormalization (`src/core/glm_prefill.cu`, `src/core/glm_window.cu`, `src/kernels/cuda/glm_fast.cu`):**
+   - Sizing the prefill loan (`MAYA_GLM_PREFILL_KEEP=11`, `492 MB`) keeps `682` SWE-profiled hot experts in GDDR7 (`4.52 GB`) and `~7,298` in pinned DDR5 (`48.5 GB`) while unlocking batched 512-token GPU prefill at `26.7 GB/s` over PCIe 4.0 ×16 (`290 tok/s` peak, `256 tok/s` across `20,543` tokens).
+   - In `fast` mode (`MAYA_GLM_DISK_SKIP_FROM=0`), cold Tier-3 experts that miss both GDDR7 and DDR5 are skipped in both prefill (`prefill_renorm_skip_kernel`) and decode/MTP verify windows (`moe_route_kernel`), rescaling surviving top-`k` expert weights by `full_sum / kept_sum` in FP64 before casting back to FP32 while keeping the final `NextN MTP` head exact (`8/8`).
+2. **Bare-metal Zen 5 AVX-512 VBMI/VNNI assembly MoE kernels (`src/kernels/cpu/zen5_glm_iq_asm.S`, `src/kernels/cpu/zen5_glm_iq.cpp`, `src/kernels/cpu/native_expert.cpp`):**
+   - Decodes `IQ2_XXS`, `IQ2_S`, `IQ3_XXS`, and `IQ3_S` codebooks via 2-plane `vpermi2b` VBMI register LUTs and lockstep 4-projection `vpdpwssd` VNNI loops (`[gate0, up0, gate1, up1]` and `[down0..down3]`), reusing every 64-byte `Q8_K` activation load `4×`.
+   - Preserves `ggml-cpu`'s exact integer accumulation and per-superblock FP32 FMA order for **`0.000 ULP` bit-identical output** (`rows_match_ggml` runtime self-check at startup; `7,542/7,542` test cases passed) while reaching **`54.84 GB/s`** at `8` threads (Zen 5 single-CCD GMI3 read ceiling).
+3. **Hardware `MONITORX`/`MWAITX` parking & closed-loop C++ NVMe thermal pacing (`src/core/glm_fast_state.hpp`, `src/kernels/cpu/pool.cpp`, `src/core/glm_fast_path.cu`):**
+   - Replaces busy-wait `PAUSE` loops in the CPU expert worker pool with cache-line-isolated (`alignas(64)`) AMD `MONITORX`/`MWAITX` hardware C-state waits between token dispatches.
+   - Polls `/sys/class/nvme/nvme*/hwmon*/temp*_input` directly inside C++ shard warming (`fast_warm`, `71.5 °C` cap) and `read_slice` (`72.5 °C` cap), holding NVMe peak temperature to **`63.8–70.9 °C`** (vs `84.9 °C` unpaced).
+
+### What Did Not Work
+
+- **External `DFlash2` speculative drafter (`Arm B2`, `15.14 tok/s` vs `21.79 tok/s` E2E):** on a `12 GB` budget, `DFlash2`'s `717 MB` weight/KV footprint evicted `136` hot experts out of GDDR7 (`682 → 546` slots, `4.52 → 3.62 GB`). The extra CPU/PCIe expert traffic outweighed its draft acceptance; `GLM-5.3`'s built-in `NextN MTP` head needed `0 MB` of separate drafter residency and won by **`+43.9%`**.
+- **Hybrid `DiskSkip4` cold-tail reads (`Arm B3`, `2.45 tok/s` E2E):** allowing NVMe expert reads on layers `0–3` and skipping only from layer `4+` still issued `18.2–33.8` synchronous SSD reads per token, leaving generation storage-bound.
+- **Unprofiled base expert residency (`Arm A`, `16.35 tok/s` vs `21.79 tok/s` E2E):** populating the `682` GDDR7 slots from generic base-corpus frequencies rather than SWE/code+math activation frequencies cut end-to-end throughput by `25.0%` (`16.35` vs `21.79 tok/s`).
+
+Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
+
+---
+
+## Repository Layout
+
+```text
+.
+├── assets/
+│   ├── photon-architecture.svg           # Light-theme architecture & benchmark plate (DWG PH-01)
+│   └── photon-architecture-dark.svg      # Dark-theme variant (prefers-color-scheme: dark)
+├── benchmarks/
+│   └── RESULTS.md                        # 4-arm shootout, Zen 5 microbenchmarks & 20.5K telemetry
+├── configs/
+│   ├── env.example.sh                    # Runtime tier sizing & NVMe thermal guard knobs
+│   ├── maya-glm53-s24-fast.example.json  # 128K fast-mode launch template (unbiased zero-disk)
+│   └── maya-glm53-s24-lossless.example.json
+├── patches/
+│   └── maya-v1.1.83-glm53-photon.patch   # Clean unified diff against mw00/project-maya @ 810e54ed
+├── scripts/
+│   └── apply-patch.sh                    # Copies Zen 5 sources & applies unified patch cleanly
+├── src/
+│   └── kernels/cpu/
+│       ├── zen5_glm_iq.hpp               # Zen 5 IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S kernel API
+│       ├── zen5_glm_iq.cpp               # 2-plane lattice VBMI/VNNI driver & CPUID guard
+│       └── zen5_glm_iq_asm.S             # Hand-written x86-64 System V Zen 5 assembly kernels
+└── tests/
+    └── zen5_glm_iq_bench.cpp             # Synthetic Maya-S24 (4096x2048) benchmark & parity harness
+```
+
+---
+
+## Reproducing Build & `0.000 ULP` Parity Tests
+
+### 1. Apply Photon onto Upstream Project Maya (`v1.1.83`)
+
+```bash
+git clone https://github.com/mw00/project-maya.git
+cd project-maya
+git checkout 810e54edb20b0e547173b6cfbc40ad0c04fb59e0
+
+/path/to/photon/scripts/apply-patch.sh "$PWD"
+```
+
+### 2. Build & Run CPU Kernel Parity Suite (No GPU Required)
+
+```bash
+cmake -B build-cpu -G Ninja \
+  -DMAYA_ENABLE_CUDA=OFF \
+  -DMAYA_BUILD_TESTS=ON \
+  -DMAYA_NATIVE_EXPERTS=ON \
+  -DCMAKE_BUILD_TYPE=Release
+ninja -C build-cpu zen5_glm_iq_bench native_rows_exact_test glm_lane_row4_test
+
+# Verify zero static constructors (.init_array) and 0.000 ULP parity against ggml-cpu
+readelf -S build-cpu/CMakeFiles/maya_kernels_cpu.dir/src/kernels/cpu/zen5_glm_iq.cpp.o | grep -i init_array || echo "CLEAN"
+./build-cpu/native_rows_exact_test
+./build-cpu/glm_lane_row4_test
+./build-cpu/zen5_glm_iq_bench
+```
+
+### 3. Build Full CUDA Engine (`sm_120` RTX 5070 or `sm_89` Ada)
+
+```bash
+cmake -B build -G Ninja \
+  -DMAYA_ENABLE_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=120 \
+  -DCMAKE_BUILD_TYPE=Release
+ninja -C build maya zen5_glm_iq_bench
+
+# Source runtime tier & thermal pacing configuration (fast | hybrid | lossless)
+MAYA_GLM53_MODE=fast source /path/to/photon/configs/env.example.sh
+```
+
+---
+
+## Credits & License
+
+Patches and kernels on top of the open-source [Project Maya](https://github.com/mw00/project-maya) engine (`v1.1.83`, commit `810e54edb20b0e547173b6cfbc40ad0c04fb59e0`, MIT License) by [Peasant Smith](https://github.com/mw00) and the Project Maya / Strata contributors.
+
+Model weights (`GLM-5.3-Flash` / `Maya-S24`) are not redistributed in this repository and remain subject to their upstream model license. All code and patches in this repository are released under the [MIT License](LICENSE).
