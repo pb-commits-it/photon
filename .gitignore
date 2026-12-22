@@ -1,0 +1,10 @@
+build/
+*.o
+*.a
+*.so
+*.bin
+*.gguf
+*.log
+__pycache__/
+*.pyc
+.DS_Store
