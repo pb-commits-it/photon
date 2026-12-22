@@ -36,7 +36,7 @@ Zen 5 AVX-512 VBMI/VNNI assembly MoE kernels, 12 GB three-tier expert residency 
    - In `fast` mode (`MAYA_GLM_DISK_SKIP_FROM=0`), cold Tier-3 experts that miss both GDDR7 and DDR5 are skipped in both prefill (`prefill_renorm_skip_kernel`) and decode/MTP verify windows (`moe_route_kernel`), rescaling surviving top-`k` expert weights by `full_sum / kept_sum` in FP64 before casting back to FP32 while keeping the final `NextN MTP` head exact (`8/8`).
 2. **Bare-metal Zen 5 AVX-512 VBMI/VNNI assembly MoE kernels (`src/kernels/cpu/zen5_glm_iq_asm.S`, `src/kernels/cpu/zen5_glm_iq.cpp`, `src/kernels/cpu/native_expert.cpp`):**
    - Decodes `IQ2_XXS`, `IQ2_S`, `IQ3_XXS`, and `IQ3_S` codebooks via 2-plane `vpermi2b` VBMI register LUTs and lockstep 4-projection `vpdpwssd` VNNI loops (`[gate0, up0, gate1, up1]` and `[down0..down3]`), reusing every 64-byte `Q8_K` activation load `4×`.
-   - Preserves `ggml-cpu`'s exact integer accumulation and per-superblock FP32 FMA order for **`0.000 ULP` bit-identical output** (`rows_match_ggml` runtime self-check at startup; `7,542/7,542` test cases passed) while reaching **`54.84 GB/s`** at `8` threads (Zen 5 single-CCD GMI3 read ceiling).
+   - Preserves `ggml-cpu`'s exact integer accumulation and per-superblock FP32 FMA order for **`0.000 ULP` bit-identical output** (`rows_match_ggml` runtime self-check on first dispatch; `7,542/7,542` test cases passed) while reaching **`54.84 GB/s`** at `8` threads (Zen 5 single-CCD GMI3 read ceiling).
 3. **Hardware `MONITORX`/`MWAITX` parking & closed-loop C++ NVMe thermal pacing (`src/core/glm_fast_state.hpp`, `src/kernels/cpu/pool.cpp`, `src/core/glm_fast_path.cu`):**
    - Replaces busy-wait `PAUSE` loops in the CPU expert worker pool with cache-line-isolated (`alignas(64)`) AMD `MONITORX`/`MWAITX` hardware C-state waits between token dispatches.
    - Polls `/sys/class/nvme/nvme*/hwmon*/temp*_input` directly inside C++ shard warming (`fast_warm`, `71.5 °C` cap) and `read_slice` (`72.5 °C` cap), holding NVMe peak temperature to **`63.8–70.9 °C`** (vs `84.9 °C` unpaced).
@@ -62,7 +62,7 @@ Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks
 │   └── RESULTS.md                        # 4-arm shootout, Zen 5 microbenchmarks & 20.5K telemetry
 ├── configs/
 │   ├── env.example.sh                    # Runtime tier sizing & NVMe thermal guard knobs
-│   ├── maya-glm53-s24-fast.example.json  # 128K fast-mode launch template (unbiased zero-disk)
+│   ├── maya-glm53-s24-fast.example.json  # 128K engine launch template (pair with env.example.sh)
 │   └── maya-glm53-s24-lossless.example.json
 ├── patches/
 │   └── maya-v1.1.83-glm53-photon.patch   # Clean unified diff against mw00/project-maya @ 810e54ed
@@ -74,7 +74,7 @@ Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks
 │       ├── zen5_glm_iq.cpp               # 2-plane lattice VBMI/VNNI driver & CPUID guard
 │       └── zen5_glm_iq_asm.S             # Hand-written x86-64 System V Zen 5 assembly kernels
 └── tests/
-    └── zen5_glm_iq_bench.cpp             # Synthetic Maya-S24 (4096x2048) benchmark & parity harness
+    └── zen5_glm_iq_bench.cpp             # Synthetic Maya-S24 (4096x2048) Zen 5 MoE microbenchmark
 ```
 
 ---
@@ -113,6 +113,7 @@ readelf -S build-cpu/CMakeFiles/maya_kernels_cpu.dir/src/kernels/cpu/zen5_glm_iq
 ```bash
 cmake -B build -G Ninja \
   -DMAYA_ENABLE_CUDA=ON \
+  -DMAYA_BUILD_TESTS=ON \
   -DCMAKE_CUDA_ARCHITECTURES=120 \
   -DCMAKE_BUILD_TYPE=Release
 ninja -C build maya zen5_glm_iq_bench

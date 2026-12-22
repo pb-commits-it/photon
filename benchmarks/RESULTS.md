@@ -15,7 +15,7 @@
 | Arm A: Base Profile + ZeroDisk + `NextN MTP` | `139–247` | `25.18–28.01` | `16.35` | `0.00` | `71.9 °C` | Unprofiled expert residency (`-25.0%` E2E vs SWE-profiled residency) |
 | Arm B2: SWE Profile + ZeroDisk + `DFlash2` | `143–242` | `18.89–20.08` | `15.14` | `0.00` | `70.9 °C` | `717 MB` external drafter evicted `136` hot GPU experts (`682 → 546`) |
 | Arm B3: SWE Profile + `DiskSkip4` + `NextN MTP` | `7–14` | `2.04–4.78` | `2.45` | `18.2–33.8` | `73.9 °C` | Hybrid cold-tail reads from layer 4+ remain NVMe-latency bound |
-| **Arm B1 — Photon `Fast` (SWE + ZeroDisk + `NextN MTP`)** | **`290` peak (`256` @ 20.5K)** | **`24.24–25.76` (`25.8` peak)** | **`21.79` (`21.8`)** | **`0.00`** | **`70.9 °C`** | **`682` GPU + `~7,298` DDR5 experts, `492 MB` prefill loan, unbiased renorm (`+43.9%` over `DFlash2`)** |
+| **Winner — Photon `Fast` (SWE Profile + ZeroDisk Renorm + NextN MTP)** | **`143–290`** (`256` @ 20.5K) | **`23.85–25.76`** | **`21.79`** | **`0.00`** | **`63.8–70.9 °C`** | **`682` GPU + `~7,298` DDR5 experts, `492 MB` prefill loan, unbiased renorm (`+43.9%` over `DFlash2`)** |
 
 ---
 

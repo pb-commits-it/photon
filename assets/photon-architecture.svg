@@ -66,10 +66,10 @@
   <text x="429" y="176" text-anchor="middle" class="mono" font-size="10" font-weight="500" fill="#A62D18">PCIe 4.0 ×16</text>
   <text x="429" y="191" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#1B1B22">26.7 GB/s</text>
   <line x1="466" y1="206" x2="392" y2="206" stroke="#D8432A" stroke-width="2" marker-end="url(#arrVerm)"/>
-  <text x="429" y="222" text-anchor="middle" class="mono" font-size="9.5" fill="#52525C">512-tok loan</text>
+  <text x="429" y="222" text-anchor="middle" class="mono" font-size="9" fill="#52525C">512-tok loan</text>
   <line x1="392" y1="252" x2="466" y2="252" stroke="#1F3FA8" stroke-width="1.75" marker-start="url(#arrCy)" marker-end="url(#arrCy)"/>
-  <text x="429" y="269" text-anchor="middle" class="mono" font-size="9.5" fill="#1F3FA8">Q8_K act / FP32</text>
-  <text x="429" y="283" text-anchor="middle" class="mono" font-size="9.5" fill="#52525C">0 pipeline gaps</text>
+  <text x="429" y="269" text-anchor="middle" class="mono" font-size="9" fill="#1F3FA8">Q8_K / FP32</text>
+  <text x="429" y="283" text-anchor="middle" class="mono" font-size="9" fill="#52525C">0 pipe gaps</text>
 
   <!-- TIER 2 CARD: DDR5 + ZEN 5 AVX-512 ASM -->
   <rect x="472" y="106" width="374" height="252" fill="#F4F2EE" stroke="#1F3FA8" stroke-width="1.25"/>
@@ -118,7 +118,7 @@
   <text x="944" y="286" class="sans tnum" font-size="12" fill="#1B1B22">• <tspan font-weight="600">NVMe drop:</tspan> 84.9 °C unpaced → 63.8–70.9 °C</text>
   <rect x="944" y="304" width="280" height="38" fill="#F4F2EE" stroke="#1B1B22" stroke-opacity="0.26" stroke-width="0.75"/>
   <text x="954" y="320" class="mono" font-size="10" font-weight="500" fill="#1B1B22">CLOSED-LOOP /SYS/CLASS/NVME HWMON GUARD</text>
-  <text x="954" y="335" class="mono" font-size="10" fill="#52525C">WARM CAP 71.5 °C · RUN CAP 72.5 °C · 0 B SWAP</text>
+  <text x="954" y="335" class="mono" font-size="9.5" fill="#52525C">WARM 71.5 °C · RUN 72.5 °C · 0 B SWAP</text>
 
   <!-- Full 11,264-Expert Proportional Residency Strip -->
   <rect x="40" y="370" width="73" height="18" fill="#D8432A"/>

@@ -25,4 +25,4 @@ echo "Applying unified patch patches/maya-v1.1.83-glm53-photon.patch..."
 git -C "$TARGET" apply --check "$REPO_ROOT/patches/maya-v1.1.83-glm53-photon.patch"
 git -C "$TARGET" apply "$REPO_ROOT/patches/maya-v1.1.83-glm53-photon.patch"
 
-echo "Done! Next: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build maya zen5_glm_iq_bench"
+echo "Done! Next: cmake -B build -G Ninja -DMAYA_ENABLE_CUDA=ON -DMAYA_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release && ninja -C build maya zen5_glm_iq_bench"
