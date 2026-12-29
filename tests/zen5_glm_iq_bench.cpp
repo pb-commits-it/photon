@@ -1,4 +1,6 @@
-// tests/zen5_glm_iq_bench.cpp - Synthetic Maya-S24 (4096 x 2048, clamp 10.0) Zen 5 MoE expert benchmark & 0-ULP verifier.
+// tests/zen5_glm_iq_bench.cpp - Synthetic Maya-S24 (4096 x 2048, clamp 10.0) Zen 5 MoE throughput microbenchmark.
+// Bit-exact 0.000-ULP parity is verified separately by native_rows_exact_test, glm_lane_row4_test,
+// tests/zen5_asm_parity_test.cpp, and the runtime rows_match_ggml guard in native_expert.cpp.
 #include "maya/kernels/cpu/native_expert.hpp"
 #include "maya/kernels/cpu/zen5_glm_iq.hpp"
 

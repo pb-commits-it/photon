@@ -1,7 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 820" width="1280" height="820" role="img" aria-labelledby="ph-title ph-desc">
   <title id="ph-title">Photon Architecture and Measured Throughput — GLM-5.3-Flash (88.2 GB MoE) on One 12 GB RTX 5070</title>
-  <desc id="ph-desc">Engineering schematic and benchmark plate for Photon on Project Maya v1.1.83: Tier 1 GDDR7 holds 682 SWE-profiled experts (4.52 GB) plus a 492 MB 512-token prefill loan over PCIe 4.0 x16 at 26.7 GB/s; Tier 2 DDR5 holds ~7,298 experts (48.5 GB) computed by hand-written Zen 5 AVX-512 VBMI/VNNI assembly at 54.8 GB/s (0.000 ULP across 7,542/7,542 checks) with MONITORX/MWAITX parking; Tier 3 2 TB NVMe SSD holds 3,284 cold experts skipped with unbiased renormalization in Fast mode or paced below 72.5 C in Lossless mode (84.9 C down to 63.8-70.9 C, 0 B swap). Prefill reaches 290 tok/s peak (70x) and 256 tok/s on 20,543 tokens; decode reaches 25.8 tok/s pure (6.9x) and 21.8 tok/s end-to-end, beating DFlash2 (15.1 tok/s) by 43.9%.</desc>
+  <desc id="ph-desc">Engineering schematic and benchmark plate for Photon on Project Maya v1.1.83: Tier 1 GDDR7 holds 682 SWE-profiled experts (4.52 GB) plus a 492 MB 512-token prefill loan over PCIe 4.0 x16 at 26.7 GB/s; Tier 2 DDR5 holds ~7,298 experts (48.5 GB) computed by Zen 5 AVX-512 VBMI/VNNI C++ intrinsics (K=1/K=2, 54.8 GB/s) and VNNI assembly (nt>=3 verify windows) (0.000 ULP across 7,542/7,542 checks) with MONITORX/MWAITX parking; Tier 3 2 TB NVMe SSD holds 3,284 cold experts skipped with approximate kept-weight renormalization in Fast mode or paced below 72.5 C in Lossless mode (84.9 C down to 63.8-70.9 C, 0 B swap). Prefill reaches 290 tok/s peak (70x) and 256 tok/s on 20,543 tokens; decode reaches 25.8 tok/s pure (6.9x) and 21.8 tok/s end-to-end, beating DFlash2 (15.1 tok/s) by 43.9%.</desc>
   <defs>
+    <!-- Font families below are CSS hints only with system fallback stacks; no font binaries or external URLs are embedded or redistributed. -->
     <style>
       .serif { font-family: "Instrument Serif", "Iowan Old Style", "Palatino Linotype", Georgia, serif; }
       .sans  { font-family: "Inter Tight", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
@@ -39,7 +40,7 @@
   <!-- SECTION I: THREE-TIER MEMORY & PCIE DATAFLOW                            -->
   <!-- ======================================================================= -->
   <text x="40" y="92" class="mono" font-size="11" font-weight="500" letter-spacing="0.08em" fill="#8AB4FF">I · THREE-TIER EXPERT RESIDENCY &amp; DATAFLOW (~7,980 / 11,264 EXPERTS IN SILICON · 0 B SWAP)</text>
-  <text x="1240" y="92" text-anchor="end" class="mono" font-size="10.5" font-weight="500" letter-spacing="0.06em" fill="#FF856D">FAST MODE: 0.00 DISK READS/TOK · UNBIASED RENORM</text>
+  <text x="1240" y="92" text-anchor="end" class="mono" font-size="10.5" font-weight="500" letter-spacing="0.06em" fill="#FF856D">FAST MODE: 0.00 DISK READS/TOK · APPROX RENORM</text>
 
   <!-- TIER 1 CARD: GPU VRAM -->
   <rect x="40" y="106" width="346" height="252" fill="#10224A" stroke="#E9E6DD" stroke-width="1.25"/>
@@ -71,7 +72,7 @@
   <text x="429" y="269" text-anchor="middle" class="mono" font-size="9" fill="#8AB4FF">Q8_K / FP32</text>
   <text x="429" y="283" text-anchor="middle" class="mono" font-size="9" fill="#9BA5BB">0 pipe gaps</text>
 
-  <!-- TIER 2 CARD: DDR5 + ZEN 5 AVX-512 ASM -->
+  <!-- TIER 2 CARD: DDR5 + ZEN 5 AVX-512 KERNELS -->
   <rect x="472" y="106" width="374" height="252" fill="#10224A" stroke="#1F4B9E" stroke-width="1.25"/>
   <rect x="472" y="106" width="374" height="4" fill="#1F4B9E"/>
   <text x="488" y="130" class="mono" font-size="10.5" font-weight="500" letter-spacing="0.07em" fill="#8AB4FF">TIER 2 · 64 GB DDR5 + RYZEN 7 9700X (ZEN 5)</text>
@@ -82,7 +83,7 @@
   <rect x="488" y="173" width="312" height="18" fill="#1F4B9E"/>
   <text x="494" y="185.5" class="mono" font-size="9.5" font-weight="500" fill="#FFFFFF">54.84 GB/S @ 8 THREADS (GMI3 CEILING · 128 µS/EXPERT)</text>
 
-  <text x="488" y="214" class="sans tnum" font-size="12" fill="#E9E6DD">• <tspan font-weight="600">Hand-written Zen 5 ASM:</tspan> 2-plane VBMI + VNNI lockstep</text>
+  <text x="488" y="214" class="sans tnum" font-size="12" fill="#E9E6DD">• <tspan font-weight="600">Zen 5 AVX-512:</tspan> C++ VBMI/VNNI (K≤2) + VNNI ASM</text>
   <text x="488" y="238" class="sans tnum" font-size="12" fill="#E9E6DD">• <tspan font-weight="600">Bit-exact 0.000 ULP:</tspan> 7,542 / 7,542 ggml-cpu checks</text>
   <text x="488" y="262" class="sans tnum" font-size="12" fill="#E9E6DD">• <tspan font-weight="600">Zero static ctors:</tspan> 0 .init_array sections · CPUID guard</text>
   <text x="488" y="286" class="sans tnum" font-size="12" fill="#E9E6DD">• <tspan font-weight="600">Worker parking:</tspan> hardware MONITORX / MWAITX</text>
@@ -112,7 +113,7 @@
   <text x="950" y="185.5" class="mono" font-size="9.5" font-weight="500" fill="#FFFFFF">PACED: 63.8–70.9 °C</text>
   <text x="1166" y="185.5" text-anchor="end" class="mono" font-size="9" font-weight="600" fill="#E9E6DD">84.9 °C</text>
 
-  <text x="944" y="214" class="sans tnum" font-size="12" fill="#E9E6DD">• <tspan font-weight="600">Fast mode:</tspan> skip cold tail + unbiased renorm</text>
+  <text x="944" y="214" class="sans tnum" font-size="12" fill="#E9E6DD">• <tspan font-weight="600">Fast mode:</tspan> skip cold tail + approx renorm</text>
   <text x="944" y="238" class="sans tnum" font-size="12" fill="#E9E6DD">• <tspan font-weight="600">Renorm law:</tspan> kept weights × (full_sum / kept_sum)</text>
   <text x="944" y="262" class="sans tnum" font-size="12" fill="#E9E6DD">• <tspan font-weight="600">Lossless mode:</tspan> exact 8/8 w/ C++ thermal guard</text>
   <text x="944" y="286" class="sans tnum" font-size="12" fill="#E9E6DD">• <tspan font-weight="600">NVMe drop:</tspan> 84.9 °C unpaced → 63.8–70.9 °C</text>
@@ -221,7 +222,7 @@
   <line x1="666" y1="572" x2="1240" y2="572" stroke="#E9E6DD" stroke-opacity="0.14" stroke-width="1"/>
 
   <!-- Sub-panel B: Zen 5 AVX-512 VBMI/VNNI Microbenchmarks (n=32 median after 16 warmups, 0..60 GB/s) -->
-  <text x="666" y="592" class="mono" font-size="10.5" font-weight="500" letter-spacing="0.06em" fill="#E9E6DD">ZEN 5 AVX-512 ASM · MAYA-S24 (IQ2_XXS + IQ2_S · MEDIAN N=32, AXIS 0..60 GB/S)</text>
+  <text x="666" y="592" class="mono" font-size="10.5" font-weight="500" letter-spacing="0.06em" fill="#E9E6DD">ZEN 5 AVX-512 KERNELS · MAYA-S24 (IQ2_XXS + IQ2_S · N=32, 0..60 GB/S)</text>
 
   <text x="666" y="618" class="mono" font-size="10.5" fill="#E9E6DD">K=1 · 1t</text>
   <text x="738" y="618" class="mono" font-size="10" fill="#C4C7D1">1,050 → 638 µs</text>
@@ -247,7 +248,7 @@
   <rect x="852" y="690" width="122.1" height="16" fill="#1F4B9E"/>
   <text x="1080.0" y="702" class="mono" font-size="10.5" font-weight="500" fill="#E9E6DD">33.29 GB/s (+37.8%)</text>
 
-  <text x="666" y="732" class="mono" font-size="9.5" fill="#9BA5BB">Parity: 7,542/7,542 bit-exact checks vs ggml-cpu vec_dot (0.000 ULP) · 0 .init_array ctors.</text>
+  <text x="666" y="732" class="mono" font-size="9.5" fill="#9BA5BB">K=1: C++ VBMI/VNNI · K=5: +VNNI ASM · 7,542/7,542 (0.000 ULP) · 0 .init_array</text>
 
   <!-- ======================================================================= -->
   <!-- ENGINEERING TITLE BLOCK (DWG PH-01)                                     -->
@@ -263,7 +264,7 @@
   <text x="36" y="788" class="mono" font-size="11" font-weight="600" letter-spacing="0.06em" fill="#E9E6DD">DWG PH-01</text>
 
   <text x="183" y="770" class="mono" font-size="8.5" letter-spacing="0.08em" fill="#9BA5BB">REVISION</text>
-  <text x="183" y="788" class="mono" font-size="11" font-weight="600" letter-spacing="0.06em" fill="#E9E6DD">REV A</text>
+  <text x="183" y="788" class="mono" font-size="11" font-weight="600" letter-spacing="0.06em" fill="#E9E6DD">REV B</text>
 
   <text x="283" y="770" class="mono" font-size="8.5" letter-spacing="0.08em" fill="#9BA5BB">SCALE</text>
   <text x="283" y="788" class="mono" font-size="11" font-weight="600" letter-spacing="0.06em" fill="#E9E6DD">SCALE NTS</text>

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Example environment settings for GLM-5.3-Flash Maya-S24 Photon on 12 GB VRAM + 64 GB DDR5.
-# MODE: fast (0 disk reads/tok, unbiased renorm) | hybrid (skip cold from L4+) | lossless (exact 8/8)
+# MODE: fast (0 disk reads/tok, approx kept-weight renorm) | hybrid (skip cold from L4+) | lossless (exact 8/8)
 
 MODE="${MAYA_GLM53_MODE:-fast}"
 

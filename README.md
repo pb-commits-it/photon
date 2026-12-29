@@ -1,6 +1,6 @@
 # Photon — `GLM-5.3-Flash` (`88.2 GB` MoE) on One `12 GB` GPU
 
-Zen 5 AVX-512 VBMI/VNNI assembly MoE kernels, 12 GB three-tier expert residency with unbiased zero-disk renormalization, `MONITORX`/`MWAITX` hardware worker parking, and closed-loop NVMe thermal pacing for `GLM-5.3-Flash` (`Maya-S24`, `11,264` routed experts, `128K` context) on one `12 GB RTX 5070` with a `Ryzen 7 9700X` and `64 GB DDR5`.
+Zen 5 AVX-512 VBMI/VNNI MoE kernels (C++ intrinsics + VNNI assembly), 12 GB three-tier expert residency with approximate kept-weight zero-disk renormalization, `MONITORX`/`MWAITX` hardware worker parking, and closed-loop NVMe thermal pacing for `GLM-5.3-Flash` (`Maya-S24`, `11,264` routed experts, `128K` context) on one `12 GB RTX 5070` with a `Ryzen 7 9700X` and `64 GB DDR5`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/photon-architecture-dark.svg">
@@ -12,8 +12,8 @@ Zen 5 AVX-512 VBMI/VNNI assembly MoE kernels, 12 GB three-tier expert residency 
 1. **`GLM-5.3-Flash` (`88.2 GB` MoE, `128K` context)** running locally on **one `12 GB RTX 5070`** with an **AMD `Ryzen 7 9700X`** (`8c/16t` Zen 5) and **`64 GB DDR5`**.
 2. **Decode (`6.9×` over stock `v1.1.83`):** `3.3–3.9 → 25.8 tok/s` pure decode (**`21.8 tok/s`** end-to-end across the 4-arm shootout suite).
 3. **Prefill (`70×` over stock `v1.1.83`):** `3–4 → 290 tok/s` peak batched 512-token GPU prefill (**`256 tok/s`** measured live on a `20,543`-token prompt in `80.3 s`, saturating PCIe 4.0 ×16 at `26.7 GB/s` with `0` pipeline gaps).
-4. **Hand-written Zen 5 AVX-512 VBMI/VNNI assembly kernels (`src/kernels/cpu/zen5_glm_iq_asm.S`):** **bit-exact `0.000 ULP` parity** (`7,542/7,542` checks against `ggml-cpu`), `0` `.init_array` static constructors, and **`54.8 GB/s`** at `8` threads (`+64.6%` at `1t`, `+28.1%` at `8t`, `+37.8%` on `K=5` speculative verify windows).
-5. **12 GB three-tier expert residency:** pins the **`682` hottest SWE-profiled experts** in GDDR7 (`4.52 GB`) and **`~7,298` experts** in DDR5 (`48.5 GB`, `~7,980 / 11,264` resident in silicon), lends **`492 MB`** of VRAM slots during 512-token batched prefill, and uses unbiased kept-weight renormalization (`full_sum / kept_sum`) in `fast` mode (`0.00` disk reads/tok) or exact `8/8` routing in `lossless` mode.
+4. **Zen 5 AVX-512 MoE kernels (`src/kernels/cpu/zen5_glm_iq.cpp` + `src/kernels/cpu/zen5_glm_iq_asm.S`):** **bit-exact `0.000 ULP` parity** (`7,542/7,542` checks against `ggml-cpu`), `0` `.init_array` static constructors, **`54.8 GB/s`** at `8` threads via register-resident C++ AVX-512 VBMI/VNNI intrinsics on `K=1`/`K=2` (`+64.6%` at `1t`, `+28.1%` at `8t`), and C++ VBMI decode + hand-written AVX-512 VNNI assembly (`zen5_glm_iq_asm.S`) on multi-token verify windows (`nt >= 3`, `+37.8%` on `K=5`).
+5. **12 GB three-tier expert residency:** pins the **`682` hottest SWE-profiled experts** in GDDR7 (`4.52 GB`) and **`~7,298` experts** in DDR5 (`48.5 GB`, `~7,980 / 11,264` resident in silicon), lends **`492 MB`** of VRAM slots during 512-token batched prefill, and uses approximate kept-weight renormalization (`full_sum / kept_sum`, preserving total routing weight mass while omitting cold Tier-3 experts) in `fast` mode (`0.00` disk reads/tok) or exact `8/8` routing in `lossless` mode.
 6. **Drafter shootout (`NextN MTP` vs `DFlash2`):** built-in `NextN MTP` beat `DFlash2` by **`+43.9%`** (**`21.8` vs `15.1 tok/s`**) because `DFlash2`'s `717 MB` footprint evicted `136` hot GPU experts (`682 → 546`).
 7. **Thermal pacing & hardware worker parking:** `MONITORX`/`MWAITX` worker parking and closed-loop C++ `/sys/class/nvme` thermal pacing took the `2 TB NVMe SSD` from **`84.9 °C` to `63.8–70.9 °C`** with **`0 B` swap**.
 
@@ -31,11 +31,11 @@ Zen 5 AVX-512 VBMI/VNNI assembly MoE kernels, 12 GB three-tier expert residency 
 
 ### What Worked
 
-1. **Three-tier residency, `492 MB` prefill slot loan & unbiased zero-disk renormalization (`src/core/glm_prefill.cu`, `src/core/glm_window.cu`, `src/kernels/cuda/glm_fast.cu`):**
+1. **Three-tier residency, `492 MB` prefill slot loan & approximate zero-disk weight renormalization (`src/core/glm_prefill.cu`, `src/core/glm_window.cu`, `src/kernels/cuda/glm_fast.cu`):**
    - Sizing the prefill loan (`MAYA_GLM_PREFILL_KEEP=11`, `492 MB`) keeps `682` SWE-profiled hot experts in GDDR7 (`4.52 GB`) and `~7,298` in pinned DDR5 (`48.5 GB`) while unlocking batched 512-token GPU prefill at `26.7 GB/s` over PCIe 4.0 ×16 (`290 tok/s` peak, `256 tok/s` across `20,543` tokens).
-   - In `fast` mode (`MAYA_GLM_DISK_SKIP_FROM=0`), cold Tier-3 experts that miss both GDDR7 and DDR5 are skipped in both prefill (`prefill_renorm_skip_kernel`) and decode/MTP verify windows (`moe_route_kernel`), rescaling surviving top-`k` expert weights by `full_sum / kept_sum` in FP64 before casting back to FP32 while keeping the final `NextN MTP` head exact (`8/8`).
-2. **Bare-metal Zen 5 AVX-512 VBMI/VNNI assembly MoE kernels (`src/kernels/cpu/zen5_glm_iq_asm.S`, `src/kernels/cpu/zen5_glm_iq.cpp`, `src/kernels/cpu/native_expert.cpp`):**
-   - Decodes `IQ2_XXS`, `IQ2_S`, `IQ3_XXS`, and `IQ3_S` codebooks via 2-plane `vpermi2b` VBMI register LUTs and lockstep 4-projection `vpdpwssd` VNNI loops (`[gate0, up0, gate1, up1]` and `[down0..down3]`), reusing every 64-byte `Q8_K` activation load `4×`.
+   - In `fast` mode (`MAYA_GLM_DISK_SKIP_FROM=0`), cold Tier-3 experts that miss both GDDR7 and DDR5 are skipped in both prefill (`prefill_renorm_skip_kernel`) and decode/MTP verify windows (`moe_route_kernel`), rescaling surviving top-`k` expert weights by `full_sum / kept_sum` in FP64 before casting back to FP32 while keeping the final `NextN MTP` head exact (`8/8`). Because cold Tier-3 experts are deterministically omitted rather than evaluated, `fast` mode is an approximate routing tradeoff relative to exact `8/8` stock and `lossless` execution.
+2. **Bare-metal Zen 5 AVX-512 MoE kernels (`src/kernels/cpu/zen5_glm_iq.cpp`, `src/kernels/cpu/zen5_glm_iq_asm.S`, `src/kernels/cpu/native_expert.cpp`):**
+   - Decodes `IQ2_XXS`, `IQ2_S`, `IQ3_XXS`, and `IQ3_S` codebooks via 2-plane `vpermi2b` VBMI register LUTs in C++ AVX-512 intrinsics (`zen5_glm_iq.cpp`): `K=1`/`K=2` (`nt = 1..2`) stay 100% register-resident in C++ VBMI/VNNI intrinsics without calling `.S`, while multi-token windows (`nt >= 3`, e.g., `K=5`) feed decoded superblocks into the hand-written AVX-512 VNNI lockstep 4-projection assembly loop (`zen5_glm_iq_asm.S`, `vpdpwssd` over `[gate0, up0, gate1, up1]` and `[down0..down3]`, reusing every 64-byte `Q8_K` activation load `4×`).
    - Preserves `ggml-cpu`'s exact integer accumulation and per-superblock FP32 FMA order for **`0.000 ULP` bit-identical output** (`rows_match_ggml` runtime self-check on first dispatch; `7,542/7,542` test cases passed) while reaching **`54.84 GB/s`** at `8` threads (Zen 5 single-CCD GMI3 read ceiling).
 3. **Hardware `MONITORX`/`MWAITX` parking & closed-loop C++ NVMe thermal pacing (`src/core/glm_fast_state.hpp`, `src/kernels/cpu/pool.cpp`, `src/core/glm_fast_path.cu`):**
    - Replaces busy-wait `PAUSE` loops in the CPU expert worker pool with cache-line-isolated (`alignas(64)`) AMD `MONITORX`/`MWAITX` hardware C-state waits between token dispatches.
@@ -62,18 +62,21 @@ Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks
 │   └── RESULTS.md                        # 4-arm shootout, Zen 5 microbenchmarks & 20.5K telemetry
 ├── configs/
 │   ├── env.example.sh                    # Runtime tier sizing & NVMe thermal guard knobs
-│   ├── maya-glm53-s24-fast.example.json  # 128K engine launch template (pair with env.example.sh)
-│   └── maya-glm53-s24-lossless.example.json
+│   ├── maya-glm53-s24-fast.example.json  # 128K fast-mode template (env: MAYA_GLM_DISK_SKIP_FROM=0)
+│   └── maya-glm53-s24-lossless.example.json  # 128K lossless-mode template (exact 8/8, NVMe-paced)
 ├── patches/
 │   └── maya-v1.1.83-glm53-photon.patch   # Clean unified diff against mw00/project-maya @ 810e54ed
 ├── scripts/
-│   └── apply-patch.sh                    # Copies Zen 5 sources & applies unified patch cleanly
+│   ├── apply-patch.sh                    # Copies Zen 5 sources & applies unified patch cleanly
+│   └── verify.sh                         # Offline local verification suite (hygiene, ISA, 0-ULP ASM)
 ├── src/
 │   └── kernels/cpu/
 │       ├── zen5_glm_iq.hpp               # Zen 5 IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S kernel API
 │       ├── zen5_glm_iq.cpp               # 2-plane lattice VBMI/VNNI driver & CPUID guard
-│       └── zen5_glm_iq_asm.S             # Hand-written x86-64 System V Zen 5 assembly kernels
+│       └── zen5_glm_iq_asm.S             # Hand-written x86-64 Zen 5 AVX-512 VNNI loop (nt >= 3)
 └── tests/
+    ├── test_remediation_hygiene.py       # Offline hygiene, attribution, config & SVG checks
+    ├── zen5_asm_parity_test.cpp          # Standalone 0.000-ULP Zen 5 ASM parity test (nt=1..4)
     └── zen5_glm_iq_bench.cpp             # Synthetic Maya-S24 (4096x2048) Zen 5 MoE microbenchmark
 ```
 
@@ -91,7 +94,18 @@ git checkout 810e54edb20b0e547173b6cfbc40ad0c04fb59e0
 /path/to/photon/scripts/apply-patch.sh "$PWD"
 ```
 
-### 2. Build & Run CPU Kernel Parity Suite (No GPU Required)
+### 2. Run Offline Local Verification & CPU Kernel Parity Suite (No GPU Required)
+
+Verify repository hygiene, ISA constraints (VNNI-only `.S`, VBMI in `.cpp`, `0` `.init_array`), standalone `0.000 ULP` Zen 5 assembly parity (`nt=1..4`), and config/SVG invariants completely offline directly in this repository:
+
+```bash
+./scripts/verify.sh
+
+# Optional: also run full upstream Project Maya CPU (and CUDA) integration checks offline
+./scripts/verify.sh --maya-dir /path/to/project-maya
+```
+
+Or build and run the upstream Project Maya CPU parity targets directly:
 
 ```bash
 cmake -B build-cpu -G Ninja \
