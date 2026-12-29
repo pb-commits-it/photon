@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -15,18 +16,54 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SVG_NS = "http://www.w3.org/2000/svg"
+MAYA_PIN = "810e54edb20b0e547173b6cfbc40ad0c04fb59e0"
 
 
 def read_text(rel_path: str) -> str:
     return (REPO_ROOT / rel_path).read_text(encoding="utf-8")
 
 
-def tracked_files() -> list[Path]:
-    out = subprocess.check_output(
-        ["git", "-C", str(REPO_ROOT), "ls-files", "-z"],
+def is_git_checkout(root: Path = REPO_ROOT) -> bool:
+    if shutil.which("git") is None:
+        return False
+    probe = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
         text=True,
+        check=False,
     )
-    return [REPO_ROOT / p for p in out.split("\x00") if p]
+    if probe.returncode != 0 or probe.stdout.strip() != "true":
+        return False
+    top = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if top.returncode != 0:
+        return False
+    return Path(top.stdout.strip()).resolve() == root.resolve()
+
+
+def repo_files(root: Path = REPO_ROOT) -> list[Path]:
+    if is_git_checkout(root):
+        out = subprocess.check_output(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            text=True,
+        )
+        return sorted(root / p for p in out.split("\x00") if p)
+
+    excluded_dirs = {".git", "__pycache__"}
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in excluded_dirs)
+        for name in sorted(filenames):
+            if name.endswith(".pyc"):
+                continue
+            p = Path(dirpath) / name
+            if p.is_file():
+                files.append(p)
+    return files
 
 
 def strip_theme_differences(svg_text: str) -> str:
@@ -124,7 +161,8 @@ class PhotonHygieneTests(unittest.TestCase):
         svg_light = read_text("assets/photon-architecture.svg")
         svg_dark = read_text("assets/photon-architecture-dark.svg")
 
-        # Reject misattribution of VBMI or K=1 to the hand-written .S file.
+        # Reject misattribution of VBMI, K=1, or zero-spill claims in docs and SVGs.
+        reg_res_phrase = "register" + "-resident"
         misattribution_patterns = [
             r"VBMI/VNNI assembly",
             r"Zen 5 ASM \+ 2-Plane VBMI",
@@ -132,6 +170,7 @@ class PhotonHygieneTests(unittest.TestCase):
             r"ZEN 5 AVX-512 ASM\s*·\s*MAYA-S24",
             r"Zen 5 AVX-512 Assembly Microbenchmarks",
             r"Hand-written Zen 5 AVX-512 VBMI/VNNI assembly kernels",
+            reg_res_phrase,
         ]
         for label, content in (
             ("README.md", readme),
@@ -142,18 +181,21 @@ class PhotonHygieneTests(unittest.TestCase):
             for pat in misattribution_patterns:
                 self.assertNotRegex(
                     content,
-                    re.compile(pat),
-                    f"{label} still misattributes VBMI/K=1 to .S ({pat})",
+                    re.compile(pat, re.IGNORECASE),
+                    f"{label} contains inaccurate kernel attribution ({pat})",
                 )
 
         # Positive attribution checks matching actual dispatch in zen5_glm_iq.cpp.
         self.assertIn("`src/kernels/cpu/zen5_glm_iq.cpp` + `src/kernels/cpu/zen5_glm_iq_asm.S`", readme)
         self.assertIn("`K=1`/`K=2`", readme)
         self.assertIn("`nt >= 3`", readme)
+        self.assertIn("no superblock buffer or `.S` call", readme)
+        self.assertIn("direct C++ AVX-512 VBMI/VNNI intrinsics without calling `.S`", readme)
         self.assertIn("## 2. Zen 5 AVX-512 Kernel Microbenchmarks (`0.000 ULP`)", results)
         self.assertIn("| Zen 5 AVX-512 Kernel |", results)
         self.assertIn("`K=1` (`nt = 1..2`)", results)
         self.assertIn("`K=5` (`nt >= 3`)", results)
+        self.assertIn("no superblock buffer or `.S` call", results)
         for label, svg in (
             ("assets/photon-architecture.svg", svg_light),
             ("assets/photon-architecture-dark.svg", svg_dark),
@@ -180,13 +222,16 @@ class PhotonHygieneTests(unittest.TestCase):
         for row in expected_rows:
             self.assertIn(row, results, f"Released benchmark row altered: {row}")
 
-        # Footnote reconciles direct integer-rounded us ratios without altering released cells.
+        # Footnote neutrally notes direct integer us ratios without falsely attributing deltas to rounding.
         for ratio in ("+52.9%", "+44.2%", "+41.7%"):
             self.assertIn(
                 ratio,
                 results,
                 f"benchmarks/RESULTS.md missing reconciliation footnote ratio {ratio}",
             )
+        self.assertIn("preserves the originally published percentage figures verbatim", results)
+        self.assertNotIn("rounding differences", results.lower())
+        self.assertNotIn("integer-rounded", results.lower())
 
         # Core released figures remain verbatim in README and both SVGs.
         for token in ("54.8 GB/s", "+64.6%", "+28.1%", "+37.8%", "290 tok/s", "256 tok/s", "25.8 tok/s", "21.8 tok/s"):
@@ -304,7 +349,7 @@ class PhotonHygieneTests(unittest.TestCase):
             urls = [u for u in url_re.findall(svg) if u != SVG_NS]
             self.assertEqual(urls, [], f"{label} contains external URLs: {urls}")
 
-        # Negative content hygiene scan across all tracked repository files (constructed dynamically).
+        # Negative content hygiene scan across all repository files (git ls-files or filesystem walk).
         disallowed_tokens = [
             "".join(["abli", "terat"]),
             "".join(["uncen", "sor"]),
@@ -316,7 +361,9 @@ class PhotonHygieneTests(unittest.TestCase):
             "".join(["at", "las"]),
         ]
         token_re = re.compile("|".join(disallowed_tokens), re.IGNORECASE)
-        for path in tracked_files():
+        files = repo_files()
+        self.assertGreater(len(files), 0, "Expected non-empty repository file list")
+        for path in files:
             if not path.is_file():
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
@@ -324,6 +371,143 @@ class PhotonHygieneTests(unittest.TestCase):
             self.assertIsNone(
                 m,
                 f"Disallowed token matched in {path.relative_to(REPO_ROOT)}: {m.group(0) if m else ''}",
+            )
+
+    def test_verify_sh_works_on_git_archive_export(self) -> None:
+        if os.environ.get("PHOTON_VERIFY_SUBPROCESS") == "1" or not is_git_checkout():
+            self.skipTest("git archive export check runs only at top level inside a git checkout")
+
+        with tempfile.TemporaryDirectory(prefix="photon-archive-export-") as tmp:
+            export_dir = Path(tmp) / "export"
+            export_dir.mkdir()
+            archive_tar = Path(tmp) / "head.tar"
+            subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "archive", "--format=tar", "-o", str(archive_tar), "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                ["tar", "-xf", str(archive_tar), "-C", str(export_dir)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            archive_tar.unlink()
+
+            self.assertFalse((export_dir / ".git").exists(), "git archive export must not contain .git")
+
+            child_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "REQUIRE_GIT")
+            }
+            child_env["PHOTON_VERIFY_SUBPROCESS"] = "1"
+
+            res = subprocess.run(
+                [str(export_dir / "scripts" / "verify.sh")],
+                cwd=str(export_dir),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"scripts/verify.sh failed on git archive HEAD export (rc={res.returncode}):\n"
+                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+            )
+            self.assertIn("SKIP (not a git checkout)", res.stdout)
+            self.assertIn("ALL OFFLINE VERIFICATION GATES PASSED", res.stdout)
+
+            # REQUIRE_GIT=1 must fail closed on a .git-less export.
+            req_env = dict(child_env)
+            req_env["REQUIRE_GIT"] = "1"
+            req_res = subprocess.run(
+                [str(export_dir / "scripts" / "verify.sh")],
+                cwd=str(export_dir),
+                env=req_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                req_res.returncode,
+                0,
+                "scripts/verify.sh with REQUIRE_GIT=1 must fail closed on a .git-less export",
+            )
+
+            # Gate 1 filesystem content hygiene must still fail closed on a .git-less export.
+            canary = export_dir / "hygiene_probe.txt"
+            canary.write_text("".join(["at", "las"]) + "\n", encoding="utf-8")
+            hyg_res = subprocess.run(
+                [str(export_dir / "scripts" / "verify.sh")],
+                cwd=str(export_dir),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                hyg_res.returncode,
+                0,
+                "scripts/verify.sh Gate 1 content hygiene must fail closed on a .git-less export",
+            )
+
+    def test_gate5_fails_closed_without_pinned_maya_commit(self) -> None:
+        if os.environ.get("PHOTON_VERIFY_SUBPROCESS") == "1" or shutil.which("git") is None:
+            self.skipTest("Gate 5 pin check runs only at top level when git is available")
+
+        with tempfile.TemporaryDirectory(prefix="photon-fake-maya-") as tmp:
+            fake_maya = Path(tmp) / "fake-maya"
+            fake_maya.mkdir()
+            subprocess.run(
+                ["git", "-C", str(fake_maya), "-c", "init.defaultBranch=main", "init"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(fake_maya),
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "init",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            child_env = dict(os.environ)
+            child_env["PHOTON_VERIFY_SUBPROCESS"] = "1"
+            res = subprocess.run(
+                [str(REPO_ROOT / "scripts" / "verify.sh"), "--maya-dir", str(fake_maya)],
+                cwd=str(REPO_ROOT),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                res.returncode,
+                0,
+                "Gate 5 must fail closed when --maya-dir lacks pinned upstream commit",
+            )
+            self.assertIn(
+                MAYA_PIN,
+                res.stderr,
+                f"Expected Gate 5 stderr to report missing pinned commit {MAYA_PIN}; got:\n{res.stderr}",
             )
 
 

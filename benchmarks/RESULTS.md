@@ -23,7 +23,7 @@
 
 ## 2. Zen 5 AVX-512 Kernel Microbenchmarks (`0.000 ULP`)
 
-Verified against `ggml-cpu` reference `vec_dot` (`7,542/7,542` bit-exact checks in `glm_lane_row4_test`, `0` diffs across all quantized row formats in `native_rows_exact_test`, and `0` `.init_array` static constructor sections in `zen5_glm_iq.cpp.o`): `K=1` (`nt = 1..2`) executes register-resident C++ AVX-512 VBMI/VNNI intrinsics (`src/kernels/cpu/zen5_glm_iq.cpp`, no `.S` call); `K=5` (`nt >= 3`) pairs C++ VBMI superblock decode with the hand-written AVX-512 VNNI lockstep 4-projection assembly loop (`src/kernels/cpu/zen5_glm_iq_asm.S`, zero VBMI instructions in `.S`).
+Verified against `ggml-cpu` reference `vec_dot` (`7,542/7,542` bit-exact checks in `glm_lane_row4_test`, `0` diffs across all quantized row formats in `native_rows_exact_test`, and `0` `.init_array` static constructor sections in `zen5_glm_iq.cpp.o`): `K=1` (`nt = 1..2`) executes C++ AVX-512 VBMI/VNNI intrinsics (no superblock buffer or `.S` call; `src/kernels/cpu/zen5_glm_iq.cpp`); `K=5` (`nt >= 3`) pairs C++ VBMI superblock decode with the hand-written AVX-512 VNNI lockstep 4-projection assembly loop (`src/kernels/cpu/zen5_glm_iq_asm.S`, zero VBMI instructions in `.S`).
 
 | Workload (`Maya-S24` `4096 × 2048`) | Threads | Baseline `v1.1.83` | Zen 5 AVX-512 Kernel | Speedup | Measured DRAM BW |
 |---|---:|---:|---:|---:|---:|
@@ -34,7 +34,7 @@ Verified against `ggml-cpu` reference `vec_dot` (`7,542/7,542` bit-exact checks 
 | `K=5` speculative verify (`IQ2_XXS` + `IQ2_S`) | `6t` | `362 µs` | **`251 µs`** | **`+45.4%`** | `27.93 GB/s` |
 | `K=5` speculative verify (`IQ2_XXS` + `IQ2_S`) | `8t` | `299 µs` | **`211 µs`** | **`+37.8%`** | `33.29 GB/s` |
 
-> *Note: Published speedup percentages are preserved verbatim from the original released benchmark record (`n=32` medians after 16 warmups). Computing `(baseline_µs / zen5_µs − 1)` directly from the integer-rounded `µs` columns above yields `+52.9%` (`K=1, 6t`), `+44.2%` (`K=5, 6t`), and `+41.7%` (`K=5, 8t`), reflecting run-to-run median/rounding differences between the recorded speedup cells and displayed `µs` columns.*
+> *Note: The `Speedup` column preserves the originally published percentage figures verbatim. Computing `(baseline_µs / zen5_µs − 1)` directly from the integer `µs` columns above yields `+52.9%` (`K=1, 6t`), `+44.2%` (`K=5, 6t`), and `+41.7%` (`K=5, 8t`).*
 
 ---
 

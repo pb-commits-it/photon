@@ -17,7 +17,7 @@ usage() {
 Usage: ./scripts/verify.sh [--maya-dir <path>] [--cuda] [-h|--help]
 
 Runs offline verification gates for Photon without any network access:
-  Gate 1: Repository hygiene, git identity/trailer guard, and content scan
+  Gate 1: Repository hygiene, git identity/trailer guard (REQUIRE_GIT=1 to enforce), and content scan
   Gate 2: Shell, JSON, SVG XML/parity, and unified patch static checks
   Gate 3: Offline ASM & C++ compilation (-Werror, 0 .init_array, ISA guard)
   Gate 4: Standalone Zen 5 ASM 0.000-ULP parity test and Python hygiene suite
@@ -52,6 +52,10 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ -n "$MAYA_DIR" ] && [ -d "$MAYA_DIR" ]; then
+    MAYA_DIR="$(cd "$MAYA_DIR" && pwd -P)"
+fi
+
 TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/photon-verify.XXXXXX")"
 cleanup() {
     rm -rf "$TMPDIR_WORK"
@@ -66,40 +70,60 @@ if [ -e ".github" ] || [ -e ".github/workflows/ci.yml" ]; then
     exit 1
 fi
 
-python3 - <<'PY'
+IS_GIT_CHECKOUT=0
+if command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    GIT_TOP="$(git -C "$REPO_ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [ -n "$GIT_TOP" ] && [ "$(cd "$GIT_TOP" && pwd -P)" = "$(cd "$REPO_ROOT" && pwd -P)" ]; then
+        IS_GIT_CHECKOUT=1
+    fi
+fi
+
+if [ "$IS_GIT_CHECKOUT" -eq 0 ]; then
+    if [ "${REQUIRE_GIT:-0}" = "1" ]; then
+        echo "FAIL: not a git checkout (REQUIRE_GIT=1 requires git history checks)" >&2
+        exit 1
+    fi
+    echo "SKIP (not a git checkout): git commit identity and trailer checks require .git (set REQUIRE_GIT=1 to enforce)"
+fi
+
+python3 - "$IS_GIT_CHECKOUT" <<'PY'
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-allowed_author = "288492227+pb-commits-it@users.noreply.github.com"
-allowed_committers = {allowed_author, "noreply@github.com"}
-trailer_prefixes = (
-    ("co-" + "authored" + "-by:").lower(),
-    ("generated-" + "by:").lower(),
-)
+is_git_checkout = sys.argv[1] == "1"
 
-out = subprocess.check_output(
-    ["git", "log", "--format=%H%x09%ae%x09%ce"],
-    text=True,
-)
-for row in out.splitlines():
-    sha, ae, ce = row.split("\t")
-    if ae != allowed_author or ce not in allowed_committers:
-        print(f"FAIL: unexpected commit identity on {sha[:12]}: author={ae} committer={ce}", file=sys.stderr)
-        sys.exit(1)
+if is_git_checkout:
+    allowed_author = "288492227+pb-commits-it@users.noreply.github.com"
+    allowed_committers = {allowed_author, "noreply@github.com"}
+    trailer_prefixes = (
+        ("co-" + "authored" + "-by:").lower(),
+        ("generated-" + "by:").lower(),
+    )
 
-bodies = subprocess.check_output(["git", "log", "--format=%H%x00%B%x1e"], text=True)
-for rec in bodies.split("\x1e"):
-    rec = rec.strip()
-    if not rec or "\x00" not in rec:
-        continue
-    sha, body = rec.split("\x00", 1)
-    for ln in body.splitlines():
-        low = ln.strip().lower()
-        if any(low.startswith(p) for p in trailer_prefixes):
-            print(f"FAIL: disallowed attribution trailer on {sha[:12]}", file=sys.stderr)
+    out = subprocess.check_output(
+        ["git", "log", "--format=%H%x09%ae%x09%ce"],
+        text=True,
+    )
+    for row in out.splitlines():
+        sha, ae, ce = row.split("\t")
+        if ae != allowed_author or ce not in allowed_committers:
+            print(f"FAIL: unexpected commit identity on {sha[:12]}: author={ae} committer={ce}", file=sys.stderr)
             sys.exit(1)
+
+    bodies = subprocess.check_output(["git", "log", "--format=%H%x00%B%x1e"], text=True)
+    for rec in bodies.split("\x1e"):
+        rec = rec.strip()
+        if not rec or "\x00" not in rec:
+            continue
+        sha, body = rec.split("\x00", 1)
+        for ln in body.splitlines():
+            low = ln.strip().lower()
+            if any(low.startswith(p) for p in trailer_prefixes):
+                print(f"FAIL: disallowed attribution trailer on {sha[:12]}", file=sys.stderr)
+                sys.exit(1)
 
 disallowed_tokens = [
     "".join(["abli", "terat"]),
@@ -112,20 +136,35 @@ disallowed_tokens = [
     "".join(["at", "las"]),
 ]
 token_re = re.compile("|".join(disallowed_tokens), re.IGNORECASE)
-files_out = subprocess.check_output(["git", "ls-files", "-z"], text=True)
-for rel in files_out.split("\x00"):
-    if not rel:
-        continue
-    p = Path(rel)
+
+if is_git_checkout:
+    files_out = subprocess.check_output(["git", "ls-files", "-z"], text=True)
+    paths = [Path(rel) for rel in sorted(files_out.split("\x00")) if rel]
+else:
+    excluded_dirs = {".git", "__pycache__"}
+    paths = []
+    for dirpath, dirnames, filenames in os.walk("."):
+        dirnames[:] = sorted(d for d in dirnames if d not in excluded_dirs)
+        for name in sorted(filenames):
+            if name.endswith(".pyc"):
+                continue
+            p = Path(dirpath) / name
+            if p.is_file():
+                paths.append(p)
+
+for p in paths:
     if not p.is_file():
         continue
     text = p.read_text(encoding="utf-8", errors="ignore")
     m = token_re.search(text)
     if m:
-        print(f"FAIL: prohibited content token in {rel}: {m.group(0)}", file=sys.stderr)
+        print(f"FAIL: prohibited content token in {p}: {m.group(0)}", file=sys.stderr)
         sys.exit(1)
 
-print("PASS: Gate 1 git identity, trailers, and content hygiene clean")
+if is_git_checkout:
+    print("PASS: Gate 1 git identity, trailers, and content hygiene clean")
+else:
+    print("PASS: Gate 1 filesystem content hygiene clean (not a git checkout)")
 PY
 
 echo "=== [Gate 2] Shell, JSON, SVG & Patch Static Checks ==="
@@ -369,8 +408,23 @@ python3 -m unittest -v tests/test_remediation_hygiene.py 2>&1
 
 echo "=== [Gate 5] Optional Upstream Project Maya Integration ==="
 if [ -n "$MAYA_DIR" ]; then
-    if [ ! -d "$MAYA_DIR/.git" ]; then
+    if ! command -v git >/dev/null 2>&1; then
+        echo "FAIL: --maya-dir requires 'git' on PATH" >&2
+        exit 1
+    fi
+    if [ ! -d "$MAYA_DIR" ] || ! git -C "$MAYA_DIR" rev-parse --git-dir >/dev/null 2>&1; then
         echo "FAIL: --maya-dir ($MAYA_DIR) is not a git repository" >&2
+        exit 1
+    fi
+    MAYA_PIN="810e54edb20b0e547173b6cfbc40ad0c04fb59e0"
+    MAYA_WORK="$TMPDIR_WORK/project-maya"
+    git clone --local --no-hardlinks "$MAYA_DIR" "$MAYA_WORK"
+    if ! git -C "$MAYA_WORK" rev-parse --verify "${MAYA_PIN}^{commit}" >/dev/null 2>&1; then
+        echo "FAIL: --maya-dir ($MAYA_DIR) is missing required upstream commit ${MAYA_PIN}" >&2
+        exit 1
+    fi
+    if ! git -C "$MAYA_WORK" checkout --detach "$MAYA_PIN"; then
+        echo "FAIL: failed to checkout pinned upstream commit ${MAYA_PIN} in ${MAYA_WORK}" >&2
         exit 1
     fi
     for tool in cmake ninja; do
@@ -379,11 +433,6 @@ if [ -n "$MAYA_DIR" ]; then
             exit 1
         fi
     done
-    MAYA_WORK="$TMPDIR_WORK/project-maya"
-    git clone --local --no-hardlinks "$MAYA_DIR" "$MAYA_WORK"
-    if git -C "$MAYA_WORK" rev-parse --verify "810e54edb20b0e547173b6cfbc40ad0c04fb59e0^{commit}" >/dev/null 2>&1; then
-        git -C "$MAYA_WORK" checkout --detach 810e54edb20b0e547173b6cfbc40ad0c04fb59e0
-    fi
     ./scripts/apply-patch.sh "$MAYA_WORK"
     cmake -S "$MAYA_WORK" -B "$MAYA_WORK/build-cpu" -G Ninja \
         -DMAYA_ENABLE_CUDA=OFF \
@@ -419,8 +468,18 @@ fi
 
 echo "=== [Gate 6] Optional Local gitleaks Secret Scan ==="
 if command -v gitleaks >/dev/null 2>&1; then
-    gitleaks git --redact --exit-code 1 --no-banner .
-    echo "PASS: Gate 6 gitleaks clean"
+    if [ "$IS_GIT_CHECKOUT" -eq 1 ]; then
+        gitleaks git --redact --exit-code 1 --no-banner .
+        echo "PASS: Gate 6 gitleaks git scan clean"
+    elif gitleaks dir --help >/dev/null 2>&1; then
+        gitleaks dir --redact --exit-code 1 --no-banner .
+        echo "PASS: Gate 6 gitleaks dir scan clean (not a git checkout)"
+    elif [ "${REQUIRE_GITLEAKS:-0}" = "1" ]; then
+        echo "FAIL: gitleaks requires a git checkout or 'gitleaks dir' support" >&2
+        exit 1
+    else
+        echo "SKIP (not a git checkout): gitleaks git scan requires .git"
+    fi
 elif [ "${REQUIRE_GITLEAKS:-0}" = "1" ]; then
     echo "FAIL: gitleaks is required (REQUIRE_GITLEAKS=1) but not installed" >&2
     exit 1
