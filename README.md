@@ -68,14 +68,21 @@ Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks
 │   └── maya-v1.1.83-glm53-photon.patch   # Clean unified diff against mw00/project-maya @ 810e54ed
 ├── scripts/
 │   ├── apply-patch.sh                    # Copies Zen 5 sources & applies unified patch cleanly
+│   ├── build_v02.sh                      # Shared offline C++20 build & ELF/ISA verification helper
 │   └── verify.sh                         # Offline local verification suite (hygiene, ISA, 0-ULP ASM)
 ├── src/
-│   └── kernels/cpu/
-│       ├── zen5_glm_iq.hpp               # Zen 5 IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S kernel API
-│       ├── zen5_glm_iq.cpp               # 2-plane lattice VBMI/VNNI driver & CPUID guard
-│       └── zen5_glm_iq_asm.S             # Hand-written x86-64 Zen 5 AVX-512 VNNI loop (nt >= 3)
+│   ├── kernels/cpu/
+│   │   ├── zen5_glm_iq.hpp               # Zen 5 IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S kernel API
+│   │   ├── zen5_glm_iq.cpp               # 2-plane lattice VBMI/VNNI driver & CPUID guard
+│   │   └── zen5_glm_iq_asm.S             # Hand-written x86-64 Zen 5 AVX-512 VNNI loop (nt >= 3)
+│   └── quant/
+│       ├── synth_blocks.hpp              # Wire-exact in-memory quantized block & codebook API
+│       └── synth_blocks.cpp              # Deterministic SplitMix64 quantizers & constinit codebooks
 └── tests/
+    ├── test_fp16_f16c_check.cpp          # Isolated -mf16c TU verifying fp16 <-> fp32 vs hardware F16C
     ├── test_remediation_hygiene.py       # Offline hygiene, attribution, config & SVG checks
+    ├── test_synth_blocks.cpp             # Block layout, fp16/F16C, IQ lattice & golden-digest tests
+    ├── test_v02_published_guard.py       # SHA-256 immutability guard pinning all 16 frozen v0.1 files
     ├── zen5_asm_parity_test.cpp          # Standalone 0.000-ULP Zen 5 ASM parity test (nt=1..4)
     └── zen5_glm_iq_bench.cpp             # Synthetic Maya-S24 (4096x2048) Zen 5 MoE microbenchmark
 ```
@@ -134,6 +141,22 @@ ninja -C build maya zen5_glm_iq_bench
 
 # Source runtime tier & thermal pacing configuration (fast | hybrid | lossless)
 MAYA_GLM53_MODE=fast source /path/to/photon/configs/env.example.sh
+```
+
+---
+
+## v0.2 Offline Developer & Verification Tooling
+
+### Synthetic In-Memory Quantized Block Generator & Published-Artifact Guard
+
+`src/quant/synth_blocks.{hpp,cpp}` provides deterministic SplitMix64 in-memory quantized block generation (`Q4_0`, `Q4_K`, `Q8_0`, `Q8_K`, `IQ2_XXS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`), `constinit` `.rodata` lattice-valid codebooks (`0` `.init_array`), and IEEE-754 `fp16 <-> fp32` conversions verified bit-for-bit against hardware F16C via `tests/test_fp16_f16c_check.cpp`. It operates strictly on synthetic in-memory CPU buffers (zero file I/O, zero model-weight loaders, zero serializers). `tests/test_v02_published_guard.py` pins exact SHA-256 hashes for all 16 frozen v0.1 published artifacts.
+
+```bash
+OUT="$(mktemp -d)"
+./scripts/build_v02.sh --out-dir "$OUT" --targets synth
+"$OUT/test_synth_blocks"
+python3 -m unittest -v tests/test_v02_published_guard.py
+rm -rf "$OUT"
 ```
 
 ---

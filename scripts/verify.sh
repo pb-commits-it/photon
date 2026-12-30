@@ -168,11 +168,12 @@ else:
 PY
 
 echo "=== [Gate 2] Shell, JSON, SVG & Patch Static Checks ==="
-bash -n scripts/apply-patch.sh scripts/verify.sh
+bash -n scripts/apply-patch.sh scripts/verify.sh scripts/build_v02.sh
 sh -n configs/env.example.sh
+python3 -m py_compile tests/test_v02_published_guard.py
 
 if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck scripts/apply-patch.sh scripts/verify.sh configs/env.example.sh
+    shellcheck scripts/apply-patch.sh scripts/verify.sh scripts/build_v02.sh configs/env.example.sh
     echo "PASS: shellcheck clean"
 elif [ "${REQUIRE_SHELLCHECK:-0}" = "1" ]; then
     echo "FAIL: shellcheck is required (REQUIRE_SHELLCHECK=1) but not installed" >&2
@@ -398,11 +399,16 @@ if ! grep -Eiq '\b(vpermi2b|vpermt2b)\b' "$CPP_DISASM"; then
 fi
 echo "PASS: zen5_glm_iq.cpp (-Werror, 0 .init_array, VBMI vpermi2b/vpermt2b present)"
 
+./scripts/build_v02.sh --out-dir "$TMPDIR_WORK" --targets synth
+
 echo "=== [Gate 4] Offline Zen 5 Bit-Exactness Harness & Hygiene Unit Tests ==="
 PARITY_BIN="$TMPDIR_WORK/zen5_asm_parity_test"
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -mfma \
     tests/zen5_asm_parity_test.cpp "$ASM_OBJ" -o "$PARITY_BIN"
 "$PARITY_BIN"
+
+"$TMPDIR_WORK/test_synth_blocks"
+python3 -m unittest -v tests/test_v02_published_guard.py 2>&1
 
 python3 -m unittest -v tests/test_remediation_hygiene.py 2>&1
 
