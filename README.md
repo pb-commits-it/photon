@@ -69,8 +69,11 @@ Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks
 ├── scripts/
 │   ├── apply-patch.sh                    # Copies Zen 5 sources & applies unified patch cleanly
 │   ├── build_v02.sh                      # Shared offline C++20 build & ELF/ISA verification helper
+│   ├── roofline_bench.py                 # Wrapper, schema validator & knee analyzer for MoE roofline CLI
 │   └── verify.sh                         # Offline local verification suite (hygiene, ISA, 0-ULP ASM)
 ├── src/
+│   ├── bench/
+│   │   └── moe_roofline_bench.cpp        # DRAM-bound synthetic CPU MoE roofline benchmark CLI
 │   ├── kernels/cpu/
 │   │   ├── isa_dot_avx2.cpp              # COMDAT-isolated AVX2+FMA+F16C dot-product kernels
 │   │   ├── isa_dot_avx512.cpp            # COMDAT-isolated AVX-512 VNNI+VBMI dot-product kernels
@@ -89,6 +92,7 @@ Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks
     ├── test_fp16_f16c_check.cpp          # Isolated -mf16c TU verifying fp16 <-> fp32 vs hardware F16C
     ├── test_isa_parity.cpp               # Multi-ISA & unmodified Zen 5 0.000-ULP parity suite
     ├── test_remediation_hygiene.py       # Offline hygiene, attribution, config & SVG checks
+    ├── test_roofline_bench.py            # Roofline schema, cache-line, knee & negative CLI tests
     ├── test_synth_blocks.cpp             # Block layout, fp16/F16C, IQ lattice & golden-digest tests
     ├── test_v02_published_guard.py       # SHA-256 immutability guard pinning all 16 frozen v0.1 files
     ├── zen5_asm_parity_test.cpp          # Standalone 0.000-ULP Zen 5 ASM parity test (nt=1..4)
@@ -173,6 +177,20 @@ rm -rf "$OUT"
 
 ```bash
 LC_ALL=C REQUIRE_GIT=1 PHOTON_REQUIRE_AVX512=1 ./scripts/verify.sh
+```
+
+### CPU MoE Expert-Offload Roofline Micro-Benchmark CLI
+
+`src/bench/moe_roofline_bench.cpp` and `scripts/roofline_bench.py` provide an offline synthetic CPU MoE roofline micro-benchmark emitting `photon.roofline.v1` JSON or Markdown tables. The default `maya-s24` profile rotates across 64 distinct experts (`428.00 MiB` working set, `13.375×` a `32 MiB` L3 LLC) to avoid cache-resident bandwidth inflation, while `quick` (`3.34 MiB`) is labeled as a cache-resident smoke profile. Both report `working_set_bytes`, `llc_bytes`, `cache_resident`, `dram_representative`, contiguous 64-byte cache-line utilization, thread-invariant FNV-1a-64 checksums, and ratio-normalized scaling-knee elasticity.
+
+> *Note: This CLI benchmarks the standalone reference `isa_dot` kernels on synthetic in-memory slabs — **not** the production Project Maya `zen5_glm_iq` fused SwiGLU or `MONITORX`/`MWAITX` worker-pool path — and its telemetry is **not comparable** to the published production numbers in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).*
+
+```bash
+# Cache-resident functional smoke
+./scripts/roofline_bench.py --profile quick --threads 1,2,4 --nt 1 --markdown
+
+# DRAM-bound 64-expert (428 MiB) sweep
+./scripts/roofline_bench.py --profile maya-s24 --threads 1,4,8 --nt 1 --json
 ```
 
 ---

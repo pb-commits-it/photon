@@ -170,7 +170,7 @@ PY
 echo "=== [Gate 2] Shell, JSON, SVG & Patch Static Checks ==="
 bash -n scripts/apply-patch.sh scripts/verify.sh scripts/build_v02.sh
 sh -n configs/env.example.sh
-python3 -m py_compile tests/test_v02_published_guard.py
+python3 -m py_compile tests/test_v02_published_guard.py scripts/roofline_bench.py tests/test_roofline_bench.py
 
 if command -v shellcheck >/dev/null 2>&1; then
     shellcheck scripts/apply-patch.sh scripts/verify.sh scripts/build_v02.sh configs/env.example.sh
@@ -303,7 +303,7 @@ print(f"PASS: unified patch structurally valid across all {len(found_targets)} u
 PY
 
 echo "=== [Gate 3] Offline ASM & C++ Compilation (-Werror, 0 .init_array, ISA Guard) ==="
-./scripts/build_v02.sh --out-dir "$TMPDIR_WORK" --targets synth,isa
+./scripts/build_v02.sh --out-dir "$TMPDIR_WORK" --targets synth,isa,roofline
 ASM_OBJ="$TMPDIR_WORK/zen5_glm_iq_asm.o"
 
 echo "=== [Gate 4] Offline Zen 5 Bit-Exactness Harness & Hygiene Unit Tests ==="
@@ -328,6 +328,7 @@ if MAYA_NO_IQ512=1 PHOTON_REQUIRE_AVX512=1 "$TMPDIR_WORK/test_isa_parity" >/dev/
     exit 1
 fi
 echo "PASS: MAYA_NO_ZEN5_ASM / MAYA_NO_IQ512 env-override negative controls failed closed"
+PHOTON_ROOFLINE_BIN="$TMPDIR_WORK/moe_roofline_bench" python3 -m unittest -v tests/test_roofline_bench.py 2>&1
 python3 -m unittest -v tests/test_v02_published_guard.py 2>&1
 
 python3 -m unittest -v tests/test_remediation_hygiene.py 2>&1

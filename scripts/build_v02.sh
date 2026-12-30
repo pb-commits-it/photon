@@ -22,6 +22,8 @@ Supported targets:
   isa       Compile COMDAT-isolated isa_dot_{scalar,avx2,avx512}.cpp, verify nm zero
             weak-code symbols and .o + linked-binary objdump ISA isolation, and link
             test_isa_parity against unmodified zen5_glm_iq.{cpp,S} (implies synth,zen5).
+  roofline  Compile moe_roofline_bench.cpp (-Werror, 0 .init_array) and link against
+            synth_blocks + isa_dot_{scalar,avx2,avx512} (-lpthread).
 EOF
 }
 
@@ -80,12 +82,16 @@ fi
 WANT_SYNTH=0
 WANT_ZEN5=0
 WANT_ISA=0
+WANT_ROOFLINE=0
+NEED_SYNTH_OBJ=0
+NEED_ISA_OBJS=0
 IFS=',' read -r -a TARGET_ARR <<< "$TARGETS"
 for t in "${TARGET_ARR[@]}"; do
     case "$t" in
-        synth) WANT_SYNTH=1 ;;
-        zen5)  WANT_ZEN5=1 ;;
-        isa)   WANT_ISA=1; WANT_SYNTH=1; WANT_ZEN5=1 ;;
+        synth)    WANT_SYNTH=1; NEED_SYNTH_OBJ=1 ;;
+        zen5)     WANT_ZEN5=1 ;;
+        isa)      WANT_ISA=1; WANT_SYNTH=1; WANT_ZEN5=1; NEED_SYNTH_OBJ=1; NEED_ISA_OBJS=1 ;;
+        roofline) WANT_ROOFLINE=1; NEED_SYNTH_OBJ=1; NEED_ISA_OBJS=1 ;;
         *)
             echo "Error: unsupported target '$t'" >&2
             exit 2
@@ -314,6 +320,7 @@ SCALAR_OBJ="$OUT_DIR/isa_dot_scalar.o"
 AVX2_OBJ="$OUT_DIR/isa_dot_avx2.o"
 AVX512_OBJ="$OUT_DIR/isa_dot_avx512.o"
 ISA_TEST_OBJ="$OUT_DIR/test_isa_parity.o"
+ROOFLINE_OBJ="$OUT_DIR/moe_roofline_bench.o"
 
 # Phase 1: Schedule all independent object compilations in parallel.
 if [ "$WANT_ZEN5" -eq 1 ]; then
@@ -324,25 +331,36 @@ if [ "$WANT_ZEN5" -eq 1 ]; then
         -c "$REPO_ROOT/src/kernels/cpu/zen5_glm_iq.cpp" -o "$CPP_OBJ"
 fi
 
-if [ "$WANT_SYNTH" -eq 1 ]; then
+if [ "$NEED_SYNTH_OBJ" -eq 1 ]; then
     # synth_blocks.cpp compiled once with NO -m ISA flags for cross-host determinism.
     run_job g++ "${COMMON_CXX_FLAGS[@]}" -O2 -I"$REPO_ROOT" \
         -c "$REPO_ROOT/src/quant/synth_blocks.cpp" -o "$SYNTH_OBJ"
+fi
+
+if [ "$WANT_SYNTH" -eq 1 ]; then
     run_job g++ "${COMMON_CXX_FLAGS[@]}" -O2 -mf16c -I"$REPO_ROOT" \
         -c "$REPO_ROOT/tests/test_fp16_f16c_check.cpp" -o "$F16C_OBJ"
     run_job g++ "${COMMON_CXX_FLAGS[@]}" -O2 -I"$REPO_ROOT" \
         -c "$REPO_ROOT/tests/test_synth_blocks.cpp" -o "$SYNTH_TEST_OBJ"
 fi
 
-if [ "$WANT_ISA" -eq 1 ]; then
+if [ "$NEED_ISA_OBJS" -eq 1 ]; then
     run_job g++ "${COMMON_CXX_FLAGS[@]}" "${SCALAR_ISA_FLAGS[@]}" -I"$REPO_ROOT" \
         -c "$REPO_ROOT/src/kernels/cpu/isa_dot_scalar.cpp" -o "$SCALAR_OBJ"
     run_job g++ "${COMMON_CXX_FLAGS[@]}" "${AVX2_ISA_FLAGS[@]}" -I"$REPO_ROOT" \
         -c "$REPO_ROOT/src/kernels/cpu/isa_dot_avx2.cpp" -o "$AVX2_OBJ"
     run_job g++ "${COMMON_CXX_FLAGS[@]}" "${AVX512_ISA_FLAGS[@]}" -I"$REPO_ROOT" \
         -c "$REPO_ROOT/src/kernels/cpu/isa_dot_avx512.cpp" -o "$AVX512_OBJ"
+fi
+
+if [ "$WANT_ISA" -eq 1 ]; then
     run_job g++ "${COMMON_CXX_FLAGS[@]}" -O2 -I"$REPO_ROOT" -I"$REPO_ROOT/tests/shim" \
         -c "$REPO_ROOT/tests/test_isa_parity.cpp" -o "$ISA_TEST_OBJ"
+fi
+
+if [ "$WANT_ROOFLINE" -eq 1 ]; then
+    run_job g++ "${COMMON_CXX_FLAGS[@]}" -O2 -I"$REPO_ROOT" \
+        -c "$REPO_ROOT/src/bench/moe_roofline_bench.cpp" -o "$ROOFLINE_OBJ"
 fi
 
 wait_all_jobs
@@ -422,4 +440,18 @@ if [ "$WANT_ISA" -eq 1 ]; then
 
     check_isa_disasm "$SCALAR_OBJ" "$AVX2_OBJ" "$AVX512_OBJ" "$ISA_BIN"
     echo "PASS: build_v02.sh [isa] (0 .init_array, 0 weak code symbols, .o + linked-binary ISA isolation verified)"
+fi
+
+if [ "$WANT_ROOFLINE" -eq 1 ]; then
+    check_no_init_array "$SYNTH_OBJ" "synth_blocks.o"
+    check_no_init_array "$SCALAR_OBJ" "isa_dot_scalar.o"
+    check_no_init_array "$AVX2_OBJ" "isa_dot_avx2.o"
+    check_no_init_array "$AVX512_OBJ" "isa_dot_avx512.o"
+    check_no_init_array "$ROOFLINE_OBJ" "moe_roofline_bench.o"
+
+    ROOFLINE_BIN="$OUT_DIR/moe_roofline_bench"
+    g++ "${COMMON_CXX_FLAGS[@]}" -O2 \
+        "$ROOFLINE_OBJ" "$SYNTH_OBJ" "$SCALAR_OBJ" "$AVX2_OBJ" "$AVX512_OBJ" \
+        -lpthread -o "$ROOFLINE_BIN"
+    echo "PASS: build_v02.sh [roofline] (-Werror, 0 .init_array, linked moe_roofline_bench)"
 fi
