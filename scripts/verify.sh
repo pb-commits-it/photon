@@ -303,103 +303,8 @@ print(f"PASS: unified patch structurally valid across all {len(found_targets)} u
 PY
 
 echo "=== [Gate 3] Offline ASM & C++ Compilation (-Werror, 0 .init_array, ISA Guard) ==="
+./scripts/build_v02.sh --out-dir "$TMPDIR_WORK" --targets synth,isa
 ASM_OBJ="$TMPDIR_WORK/zen5_glm_iq_asm.o"
-gcc -c -x assembler-with-cpp -Wall -Wextra -Werror \
-    -o "$ASM_OBJ" src/kernels/cpu/zen5_glm_iq_asm.S
-
-ASM_SEC="$TMPDIR_WORK/zen5_glm_iq_asm.sections"
-readelf -S -W "$ASM_OBJ" > "$ASM_SEC"
-if grep -qi 'init_array' "$ASM_SEC"; then
-    echo "FAIL: unexpected .init_array section in zen5_glm_iq_asm.o" >&2
-    exit 1
-fi
-if ! python3 -c '
-import re, sys
-txt = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(
-    r"^\s*\[\s*\d+\]\s+\.note\.GNU-stack\s+PROGBITS\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([A-Za-z]*)\s+\d+\s+\d+\s+\d+\s*$",
-    txt,
-    re.MULTILINE,
-)
-sys.exit(0 if (m and "X" not in m.group(1).upper()) else 1)
-' "$ASM_SEC"; then
-    echo "FAIL: missing or executable .note.GNU-stack section in zen5_glm_iq_asm.o" >&2
-    exit 1
-fi
-
-ASM_DISASM="$TMPDIR_WORK/zen5_glm_iq_asm.disasm"
-objdump -d -M intel --no-show-raw-insn "$ASM_OBJ" > "$ASM_DISASM"
-for mnem in vpdpwssd vpmaddubsw vpblendmb vfmadd231ps; do
-    if ! grep -Eiq "\\b${mnem}\\b" "$ASM_DISASM"; then
-        echo "FAIL: expected mnemonic '${mnem}' missing from zen5_glm_iq_asm.o" >&2
-        exit 1
-    fi
-done
-if grep -Eiq '\b(vpermb|vpermi2b|vpermt2b|vpmultishiftqb)\b' "$ASM_DISASM"; then
-    echo "FAIL: unexpected AVX-512 VBMI mnemonic found in zen5_glm_iq_asm.S" >&2
-    exit 1
-fi
-echo "PASS: zen5_glm_iq_asm.S (-Werror, 0 .init_array, NX GNU-stack, VNNI present, 0 VBMI)"
-
-printf '#include "src/kernels/cpu/zen5_glm_iq.hpp"\n#include "src/kernels/cpu/zen5_glm_iq.hpp"\n' \
-    | g++ -std=c++20 -fsyntax-only -Wall -Wextra -Werror -I"$REPO_ROOT" -x c++ -
-echo "PASS: zen5_glm_iq.hpp syntax-clean (-Wall -Wextra -Werror, #pragma once idempotent)"
-
-SYNTH_INC="$TMPDIR_WORK/include"
-mkdir -p "$SYNTH_INC/maya/kernels/cpu"
-cp src/kernels/cpu/zen5_glm_iq.hpp "$SYNTH_INC/maya/kernels/cpu/zen5_glm_iq.hpp"
-
-cat > "$SYNTH_INC/maya/kernels/cpu/iq_avx512.hpp" <<'EOF'
-#pragma once
-#include <cstddef>
-#include <cstdint>
-namespace maya::kernels::cpu {
-void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n,
-                const void* const* act, int nt, float* const* out, int r0, int r1) noexcept;
-}
-EOF
-
-cat > "$SYNTH_INC/maya/kernels/cpu/expert_layout.hpp" <<'EOF'
-#pragma once
-EOF
-
-cat > "$SYNTH_INC/ggml-common.h" <<'EOF'
-#pragma once
-#include <stdint.h>
-#define QK_K 256
-typedef struct {
-    float d;
-    int8_t qs[QK_K];
-    int16_t bsums[QK_K / 16];
-} block_q8_K;
-extern const uint8_t ksigns_iq2xs[128];
-extern const uint64_t iq2xxs_grid[256];
-extern const uint64_t iq2s_grid[1024];
-extern const uint32_t iq3xxs_grid[256];
-extern const uint32_t iq3s_grid[512];
-EOF
-
-CPP_OBJ="$TMPDIR_WORK/zen5_glm_iq.cpp.o"
-g++ -std=c++20 -O3 -Wall -Wextra -Werror \
-    -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni -mavx512vbmi \
-    -mbmi2 -mf16c -mfma -ffp-contract=off \
-    -I"$SYNTH_INC" -c src/kernels/cpu/zen5_glm_iq.cpp -o "$CPP_OBJ"
-
-CPP_SEC="$TMPDIR_WORK/zen5_glm_iq.cpp.sections"
-readelf -S -W "$CPP_OBJ" > "$CPP_SEC"
-if grep -qi 'init_array' "$CPP_SEC"; then
-    echo "FAIL: unexpected .init_array section in zen5_glm_iq.cpp.o" >&2
-    exit 1
-fi
-CPP_DISASM="$TMPDIR_WORK/zen5_glm_iq.cpp.disasm"
-objdump -d -M intel --no-show-raw-insn "$CPP_OBJ" > "$CPP_DISASM"
-if ! grep -Eiq '\b(vpermi2b|vpermt2b)\b' "$CPP_DISASM"; then
-    echo "FAIL: expected AVX-512 VBMI (vpermi2b/vpermt2b) missing from zen5_glm_iq.cpp.o" >&2
-    exit 1
-fi
-echo "PASS: zen5_glm_iq.cpp (-Werror, 0 .init_array, VBMI vpermi2b/vpermt2b present)"
-
-./scripts/build_v02.sh --out-dir "$TMPDIR_WORK" --targets synth
 
 echo "=== [Gate 4] Offline Zen 5 Bit-Exactness Harness & Hygiene Unit Tests ==="
 PARITY_BIN="$TMPDIR_WORK/zen5_asm_parity_test"
@@ -408,6 +313,21 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -mfma \
 "$PARITY_BIN"
 
 "$TMPDIR_WORK/test_synth_blocks"
+"$TMPDIR_WORK/test_isa_parity"
+if "$TMPDIR_WORK/test_isa_parity" --self-test-fault-injection >/dev/null 2>&1; then
+    echo "FAIL: test_isa_parity --self-test-fault-injection did not fail closed" >&2
+    exit 1
+fi
+echo "PASS: test_isa_parity --self-test-fault-injection failed closed (1-ULP fault detected)"
+if MAYA_NO_ZEN5_ASM=1 PHOTON_REQUIRE_AVX512=1 "$TMPDIR_WORK/test_isa_parity" >/dev/null 2>&1; then
+    echo "FAIL: MAYA_NO_ZEN5_ASM=1 PHOTON_REQUIRE_AVX512=1 did not fail closed" >&2
+    exit 1
+fi
+if MAYA_NO_IQ512=1 PHOTON_REQUIRE_AVX512=1 "$TMPDIR_WORK/test_isa_parity" >/dev/null 2>&1; then
+    echo "FAIL: MAYA_NO_IQ512=1 PHOTON_REQUIRE_AVX512=1 did not fail closed" >&2
+    exit 1
+fi
+echo "PASS: MAYA_NO_ZEN5_ASM / MAYA_NO_IQ512 env-override negative controls failed closed"
 python3 -m unittest -v tests/test_v02_published_guard.py 2>&1
 
 python3 -m unittest -v tests/test_remediation_hygiene.py 2>&1

@@ -72,6 +72,10 @@ Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks
 │   └── verify.sh                         # Offline local verification suite (hygiene, ISA, 0-ULP ASM)
 ├── src/
 │   ├── kernels/cpu/
+│   │   ├── isa_dot_avx2.cpp              # COMDAT-isolated AVX2+FMA+F16C dot-product kernels
+│   │   ├── isa_dot_avx512.cpp            # COMDAT-isolated AVX-512 VNNI+VBMI dot-product kernels
+│   │   ├── isa_dot_kernels.hpp           # Multi-ISA 0.000-ULP dot-product kernel API
+│   │   ├── isa_dot_scalar.cpp            # COMDAT-isolated pure-scalar reference dot kernels
 │   │   ├── zen5_glm_iq.hpp               # Zen 5 IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S kernel API
 │   │   ├── zen5_glm_iq.cpp               # 2-plane lattice VBMI/VNNI driver & CPUID guard
 │   │   └── zen5_glm_iq_asm.S             # Hand-written x86-64 Zen 5 AVX-512 VNNI loop (nt >= 3)
@@ -79,7 +83,11 @@ Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks
 │       ├── synth_blocks.hpp              # Wire-exact in-memory quantized block & codebook API
 │       └── synth_blocks.cpp              # Deterministic SplitMix64 quantizers & constinit codebooks
 └── tests/
+    ├── shim/                             # Minimal upstream headers shared by Gate 3 & ISA parity
+    │   ├── ggml-common.h                 # Minimal block_q8_K & codebook extern declarations
+    │   └── maya/kernels/cpu/             # Trampoline to zen5_glm_iq.hpp + iq_avx512/layout shims
     ├── test_fp16_f16c_check.cpp          # Isolated -mf16c TU verifying fp16 <-> fp32 vs hardware F16C
+    ├── test_isa_parity.cpp               # Multi-ISA & unmodified Zen 5 0.000-ULP parity suite
     ├── test_remediation_hygiene.py       # Offline hygiene, attribution, config & SVG checks
     ├── test_synth_blocks.cpp             # Block layout, fp16/F16C, IQ lattice & golden-digest tests
     ├── test_v02_published_guard.py       # SHA-256 immutability guard pinning all 16 frozen v0.1 files
@@ -157,6 +165,14 @@ OUT="$(mktemp -d)"
 "$OUT/test_synth_blocks"
 python3 -m unittest -v tests/test_v02_published_guard.py
 rm -rf "$OUT"
+```
+
+### Multi-ISA `0.000 ULP` Kernel Parity Suite & Shared Gate 3 Shims
+
+`src/kernels/cpu/isa_dot_{kernels.hpp,scalar.cpp,avx2.cpp,avx512.cpp}` and `tests/test_isa_parity.cpp` verify `0.000 ULP` (0 bit differences) across COMDAT-isolated Scalar, AVX2+FMA+F16C, and AVX-512 VNNI dot kernels (`Q4_0`, `Q8_0`, `Q4_K`, `IQ2_XXS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, plus raw-operand saturating `maddubs_dpwssd`) as well as unmodified production `src/kernels/cpu/zen5_glm_iq.cpp` + `zen5_glm_iq_asm.S` (`nt = 1..5`, `nb = 1..32`, subnormals, `-128` wrap-on-negate, and misaligned canary-guarded buffers) using the committed `tests/shim/` headers shared with Gate 3. Unavailable host ISAs are skipped cleanly via CPUID/XGETBV without `SIGILL`; set `PHOTON_REQUIRE_AVX512=1` to fail closed if AVX-512 VNNI+VBMI is absent or disabled.
+
+```bash
+LC_ALL=C REQUIRE_GIT=1 PHOTON_REQUIRE_AVX512=1 ./scripts/verify.sh
 ```
 
 ---
