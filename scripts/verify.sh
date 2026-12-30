@@ -170,7 +170,7 @@ PY
 echo "=== [Gate 2] Shell, JSON, SVG & Patch Static Checks ==="
 bash -n scripts/apply-patch.sh scripts/verify.sh scripts/build_v02.sh
 sh -n configs/env.example.sh
-python3 -m py_compile tests/test_v02_published_guard.py scripts/roofline_bench.py tests/test_roofline_bench.py
+python3 -m py_compile tests/test_v02_published_guard.py scripts/roofline_bench.py tests/test_roofline_bench.py scripts/audit_configs.py tests/test_audit_configs.py
 
 if command -v shellcheck >/dev/null 2>&1; then
     shellcheck scripts/apply-patch.sh scripts/verify.sh scripts/build_v02.sh configs/env.example.sh
@@ -193,6 +193,9 @@ else
     done
     echo "PASS: JSON configs valid (python3 json.tool)"
 fi
+
+./scripts/audit_configs.py --env-sh configs/env.example.sh configs/*.json
+echo "PASS: grounded launch-profile & env.example.sh parity audit clean"
 
 python3 - <<'PY'
 import re
@@ -329,6 +332,7 @@ if MAYA_NO_IQ512=1 PHOTON_REQUIRE_AVX512=1 "$TMPDIR_WORK/test_isa_parity" >/dev/
 fi
 echo "PASS: MAYA_NO_ZEN5_ASM / MAYA_NO_IQ512 env-override negative controls failed closed"
 PHOTON_ROOFLINE_BIN="$TMPDIR_WORK/moe_roofline_bench" python3 -m unittest -v tests/test_roofline_bench.py 2>&1
+python3 -m unittest -v tests/test_audit_configs.py 2>&1
 python3 -m unittest -v tests/test_v02_published_guard.py 2>&1
 
 python3 -m unittest -v tests/test_remediation_hygiene.py 2>&1

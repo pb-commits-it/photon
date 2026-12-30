@@ -68,6 +68,7 @@ Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks
 │   └── maya-v1.1.83-glm53-photon.patch   # Clean unified diff against mw00/project-maya @ 810e54ed
 ├── scripts/
 │   ├── apply-patch.sh                    # Copies Zen 5 sources & applies unified patch cleanly
+│   ├── audit_configs.py                  # Grounded static auditor for launch profiles & runtime knobs
 │   ├── build_v02.sh                      # Shared offline C++20 build & ELF/ISA verification helper
 │   ├── roofline_bench.py                 # Wrapper, schema validator & knee analyzer for MoE roofline CLI
 │   └── verify.sh                         # Offline local verification suite (hygiene, ISA, 0-ULP ASM)
@@ -89,6 +90,7 @@ Full benchmark tables and live 20.5K-token session telemetry are in [`benchmarks
     ├── shim/                             # Minimal upstream headers shared by Gate 3 & ISA parity
     │   ├── ggml-common.h                 # Minimal block_q8_K & codebook extern declarations
     │   └── maya/kernels/cpu/             # Trampoline to zen5_glm_iq.hpp + iq_avx512/layout shims
+    ├── test_audit_configs.py             # Positive/negative rule tests & static-parse checks for auditor
     ├── test_fp16_f16c_check.cpp          # Isolated -mf16c TU verifying fp16 <-> fp32 vs hardware F16C
     ├── test_isa_parity.cpp               # Multi-ISA & unmodified Zen 5 0.000-ULP parity suite
     ├── test_remediation_hygiene.py       # Offline hygiene, attribution, config & SVG checks
@@ -191,6 +193,14 @@ LC_ALL=C REQUIRE_GIT=1 PHOTON_REQUIRE_AVX512=1 ./scripts/verify.sh
 
 # DRAM-bound 64-expert (428 MiB) sweep
 ./scripts/roofline_bench.py --profile maya-s24 --threads 1,4,8 --nt 1 --json
+```
+
+### Grounded Configuration & Launch-Profile Static Auditor
+
+`scripts/audit_configs.py` statically validates Photon launch profiles (`configs/*.example.json`) and per-mode `configs/env.example.sh` parity without executing shell scripts. Every rule (`CFG-SCHEMA`, `CFG-ARGS`, `CFG-MODE`, `CFG-ENV-PARITY`, `CFG-MEMORY`, opt-in `CFG-BUDGET`, `CFG-THERMAL`, and `CFG-KERNEL`) is grounded strictly in real repository keys, CLI flags, and runtime environment knobs, with explicit binary (`MiB`/`GiB`) and decimal (`MB`/`GB`) unit flags.
+
+```bash
+./scripts/audit_configs.py --env-sh configs/env.example.sh configs/*.json
 ```
 
 ---
